@@ -24,7 +24,7 @@ export interface MythScanResult {
   epithets: Epithet[]
 }
 
-const CACHE_PREFIX = 'esoterica_myth_scan_'
+const CACHE_PREFIX = 'esoterica_myth_scan_v2_'
 
 export const MythScanService = {
   async scanEntity(entity: string, pantheon?: string): Promise<MythScanResult> {
@@ -372,16 +372,18 @@ Rules:
   extractWithRegex(text: string, entity: string, pantheon?: string): MythScanResult {
     console.warn('Using Regex Fallback for MythScan')
     const lowerText = text.toLowerCase()
+    const isRu = /[а-яА-ЯёЁ]/.test(text) || /[а-яА-ЯёЁ]/.test(entity)
     
     const findMatches = (keywords: string[], contextWords: string[] = []) => {
       // Simple keyword matching in text
       return keywords.filter(k => {
-        const regex = new RegExp(`\\b${k}\\b`, 'i')
-        if (!regex.test(text)) return false
+        const needle = k.toLowerCase()
+        const hasKeyword = isRu ? lowerText.includes(needle) : new RegExp(`\\b${k}\\b`, 'i').test(text)
+        if (!hasKeyword) return false
         
         // If context words provided, ensure one appears near the keyword (within 100 chars)
         if (contextWords.length > 0) {
-          const idx = lowerText.indexOf(k.toLowerCase())
+          const idx = lowerText.indexOf(needle)
           if (idx === -1) return false
           const context = lowerText.slice(Math.max(0, idx - 100), Math.min(lowerText.length, idx + 100))
           return contextWords.some(cw => context.includes(cw))
@@ -391,18 +393,38 @@ Rules:
     }
 
     // Common lists
-    const COMMON_ANIMALS = ['dog', 'wolf', 'snake', 'serpent', 'owl', 'raven', 'crow', 'eagle', 'lion', 'bull', 'horse', 'bear', 'cat', 'frog', 'toad', 'bat', 'spider', 'goat', 'fish', 'dolphin']
-    const COMMON_PLANTS = ['oak', 'yew', 'cypress', 'willow', 'laurel', 'olive', 'pomegranate', 'poppy', 'rose', 'lily', 'lotus', 'mandrake', 'aconite', 'belladonna', 'hemlock', 'garlic', 'mint', 'sage']
-    const COMMON_SYMBOLS = ['key', 'torch', 'crossroads', 'moon', 'sun', 'star', 'wand', 'staff', 'trident', 'thunderbolt', 'hammer', 'axe', 'sword', 'shield', 'cup', 'grail', 'cauldron', 'mirror', 'mask', 'wheel']
-    const COMMON_OFFERINGS = ['honey', 'wine', 'milk', 'water', 'oil', 'incense', 'cake', 'bread', 'fruit', 'flower', 'coin', 'candle']
-    const COMMON_COLORS = ['black', 'white', 'red', 'blue', 'green', 'yellow', 'gold', 'silver', 'purple', 'saffron']
-    const COMMON_ELEMENTS = ['fire', 'water', 'air', 'earth', 'spirit', 'aether']
-    const COMMON_PLANETS = ['sun', 'moon', 'mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune', 'pluto']
+    const COMMON_ANIMALS = isRu
+      ? ['собака', 'волк', 'змея', 'сова', 'ворон', 'ворона', 'орёл', 'лев', 'бык', 'конь', 'лошадь', 'медведь', 'кот', 'кошка', 'лягушка', 'жаба', 'летучая мышь', 'паук', 'козёл', 'рыба', 'дельфин']
+      : ['dog', 'wolf', 'snake', 'serpent', 'owl', 'raven', 'crow', 'eagle', 'lion', 'bull', 'horse', 'bear', 'cat', 'frog', 'toad', 'bat', 'spider', 'goat', 'fish', 'dolphin']
+    const COMMON_PLANTS = isRu
+      ? ['дуб', 'тис', 'кипарис', 'ива', 'лавр', 'олива', 'гранат', 'мак', 'роза', 'лилия', 'лотос', 'мандрагора', 'аконит', 'белладонна', 'болиголов', 'чеснок', 'мята', 'шалфей']
+      : ['oak', 'yew', 'cypress', 'willow', 'laurel', 'olive', 'pomegranate', 'poppy', 'rose', 'lily', 'lotus', 'mandrake', 'aconite', 'belladonna', 'hemlock', 'garlic', 'mint', 'sage']
+    const COMMON_SYMBOLS = isRu
+      ? ['ключ', 'факел', 'перекрёсток', 'перекресток', 'луна', 'солнце', 'звезда', 'жезл', 'посох', 'трезубец', 'молния', 'молот', 'топор', 'меч', 'щит', 'чаша', 'граль', 'котел', 'котёл', 'зеркало', 'маска', 'колесо']
+      : ['key', 'torch', 'crossroads', 'moon', 'sun', 'star', 'wand', 'staff', 'trident', 'thunderbolt', 'hammer', 'axe', 'sword', 'shield', 'cup', 'grail', 'cauldron', 'mirror', 'mask', 'wheel']
+    const COMMON_OFFERINGS = isRu
+      ? ['мёд', 'мед', 'вино', 'молоко', 'вода', 'масло', 'ладан', 'хлеб', 'фрукты', 'цветы', 'монета', 'свеча', 'благовония']
+      : ['honey', 'wine', 'milk', 'water', 'oil', 'incense', 'cake', 'bread', 'fruit', 'flower', 'coin', 'candle']
+    const COMMON_COLORS = isRu
+      ? ['чёрный', 'черный', 'белый', 'красный', 'синий', 'зелёный', 'зеленый', 'жёлтый', 'желтый', 'золотой', 'серебряный', 'фиолетовый', 'пурпурный']
+      : ['black', 'white', 'red', 'blue', 'green', 'yellow', 'gold', 'silver', 'purple', 'saffron']
+    const COMMON_ELEMENTS = isRu
+      ? ['огонь', 'вода', 'воздух', 'земля', 'дух', 'эфир']
+      : ['fire', 'water', 'air', 'earth', 'spirit', 'aether']
+    const COMMON_PLANETS = isRu
+      ? ['солнце', 'луна', 'меркурий', 'венера', 'марс', 'юпитер', 'сатурн', 'уран', 'нептун', 'плутон']
+      : ['sun', 'moon', 'mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune', 'pluto']
 
     // Context cues
-    const SYMBOL_CUES = ['symbol', 'attribute', 'depicted with', 'holding', 'carrying', 'sacred to']
-    const ANIMAL_CUES = ['sacred animal', 'associated with', 'form of', 'turned into']
-    const PLANT_CUES = ['sacred plant', 'associated with', 'tree', 'flower', 'herb']
+    const SYMBOL_CUES = isRu
+      ? ['символ', 'атрибут', 'изображ', 'держ', 'нес', 'священн']
+      : ['symbol', 'attribute', 'depicted with', 'holding', 'carrying', 'sacred to']
+    const ANIMAL_CUES = isRu
+      ? ['священн', 'связан', 'образ', 'преврат']
+      : ['sacred animal', 'associated with', 'form of', 'turned into']
+    const PLANT_CUES = isRu
+      ? ['священн', 'связан', 'дерев', 'цвет', 'трава', 'растен']
+      : ['sacred plant', 'associated with', 'tree', 'flower', 'herb']
 
     return {
       entity,

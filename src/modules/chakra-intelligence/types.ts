@@ -22,6 +22,8 @@ export interface ChakraData {
 export interface JournalEntry {
   id: string
   date: string
+  entryType?: 'analysis' | 'chakra_note'
+  chakra?: ChakraName
   text: string
   emotions: string[]
   chakraImpact: Partial<Record<ChakraName, number>> // e.g. { root: -10, heart: +5 }

@@ -13,6 +13,68 @@ interface ChakraDashboardProps {
   onBack?: () => void
 }
 
+function ChakraStateCard({
+  lang,
+  chakraLabel,
+  draftLevel,
+  setDraftLevel,
+  draftNote,
+  setDraftNote,
+  onSave,
+  onReset,
+  className,
+}: {
+  lang: 'ru' | 'en'
+  chakraLabel: string
+  draftLevel: number
+  setDraftLevel: (value: number) => void
+  draftNote: string
+  setDraftNote: (value: string) => void
+  onSave: () => void
+  onReset: () => void
+  className?: string
+}) {
+  return (
+    <div className={className}>
+      <div className="text-[10px] uppercase tracking-widest text-white/50 mb-1">
+        {lang === 'ru' ? 'Состояние чакры' : 'Chakra state'}
+      </div>
+      <div className="text-sm text-white/85 mb-2">{chakraLabel}</div>
+      <div className="flex items-center gap-2 mb-2">
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={draftLevel}
+          onChange={(e) => setDraftLevel(Number(e.target.value))}
+          className="flex-1 accent-indigo-400"
+        />
+        <span className="text-[11px] font-mono text-white/70 w-10 text-right">{Math.round(draftLevel)}%</span>
+      </div>
+      <textarea
+        value={draftNote}
+        onChange={(e) => setDraftNote(e.target.value)}
+        placeholder={lang === 'ru' ? 'Опишите ощущения…' : 'Describe sensations…'}
+        className="w-full h-16 resize-none bg-neutral-800 border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white placeholder:text-white/25 outline-none focus:border-indigo-400/40"
+      />
+      <div className="mt-2 flex gap-2">
+        <button
+          onClick={onSave}
+          className="flex-1 px-3 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-xs hover:bg-indigo-500/30 transition-colors"
+        >
+          {lang === 'ru' ? 'Сохранить' : 'Save'}
+        </button>
+        <button
+          onClick={onReset}
+          className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-white/60 text-xs hover:bg-white/10 transition-colors"
+        >
+          {lang === 'ru' ? 'Сброс' : 'Reset'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 function ChakraDashboard({ onBack }: ChakraDashboardProps) {
   const { state, updateChakra } = useChakra()
   const { lang } = useLang()
@@ -45,14 +107,14 @@ function ChakraDashboard({ onBack }: ChakraDashboardProps) {
         </div>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-140px)]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:h-[calc(100vh-140px)]">
         {/* Left Column: 3D Body Visualization */}
         <motion.div 
           initial={{ opacity: 0, x: -20 }}
           animate={{ opacity: 1, x: 0 }}
-          className="lg:col-span-4 h-full flex flex-col gap-6"
+          className="lg:col-span-4 lg:h-full flex flex-col gap-6"
         >
-          <div className="flex-1 bg-gradient-to-b from-purple-900/10 to-transparent rounded-2xl border border-white/5 p-1 relative overflow-hidden group">
+          <div className="lg:flex-1 bg-gradient-to-b from-purple-900/10 to-transparent rounded-2xl border border-white/5 p-1 relative overflow-hidden group">
             <div className="absolute inset-0 bg-[url('/noise.png')] opacity-20 mix-blend-overlay pointer-events-none" />
             <div className="absolute top-14 left-3 z-20 flex items-center gap-1 p-1 rounded-lg bg-black/35 border border-white/10 backdrop-blur">
               <button
@@ -88,51 +150,35 @@ function ChakraDashboard({ onBack }: ChakraDashboardProps) {
                 setDraftNote((state.chakras[chakra] as any).note || '')
               }}
             />
-            <div className="absolute bottom-3 right-3 z-20 w-[240px] rounded-xl bg-neutral-900 border border-white/20 p-3 shadow-2xl">
-              <div className="text-[10px] uppercase tracking-widest text-white/50 mb-1">
-                {lang === 'ru' ? 'Состояние чакры' : 'Chakra state'}
-              </div>
-              <div className="text-sm text-white/85 mb-2">
-                {lang === 'ru' ? state.chakras[activeChakra].nameRu : state.chakras[activeChakra].name}
-              </div>
-              <div className="flex items-center gap-2 mb-2">
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={draftLevel}
-                  onChange={(e) => setDraftLevel(Number(e.target.value))}
-                  className="flex-1 accent-indigo-400"
-                />
-                <span className="text-[11px] font-mono text-white/70 w-10 text-right">{Math.round(draftLevel)}%</span>
-              </div>
-              <textarea
-                value={draftNote}
-                onChange={(e) => setDraftNote(e.target.value)}
-                placeholder={lang === 'ru' ? 'Опишите ощущения…' : 'Describe sensations…'}
-                className="w-full h-16 resize-none bg-neutral-800 border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white placeholder:text-white/25 outline-none focus:border-indigo-400/40"
-              />
-              <div className="mt-2 flex gap-2">
-                <button
-                  onClick={() => {
-                    updateChakra(activeChakra, { level: draftLevel, note: draftNote })
-                  }}
-                  className="flex-1 px-3 py-1.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-xs hover:bg-indigo-500/30 transition-colors"
-                >
-                  {lang === 'ru' ? 'Сохранить' : 'Save'}
-                </button>
-                <button
-                  onClick={() => {
-                    setDraftLevel(state.chakras[activeChakra].level)
-                    setDraftNote((state.chakras[activeChakra] as any).note || '')
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-white/60 text-xs hover:bg-white/10 transition-colors"
-                >
-                  {lang === 'ru' ? 'Сброс' : 'Reset'}
-                </button>
-              </div>
-            </div>
+            <ChakraStateCard
+              lang={lang === 'ru' ? 'ru' : 'en'}
+              chakraLabel={lang === 'ru' ? state.chakras[activeChakra].nameRu : state.chakras[activeChakra].name}
+              draftLevel={draftLevel}
+              setDraftLevel={setDraftLevel}
+              draftNote={draftNote}
+              setDraftNote={setDraftNote}
+              onSave={() => updateChakra(activeChakra, { level: draftLevel, note: draftNote })}
+              onReset={() => {
+                setDraftLevel(state.chakras[activeChakra].level)
+                setDraftNote((state.chakras[activeChakra] as any).note || '')
+              }}
+              className="hidden md:block absolute bottom-3 right-3 z-20 w-[240px] rounded-xl bg-neutral-900 border border-white/20 p-3 shadow-2xl"
+            />
           </div>
+          <ChakraStateCard
+            lang={lang === 'ru' ? 'ru' : 'en'}
+            chakraLabel={lang === 'ru' ? state.chakras[activeChakra].nameRu : state.chakras[activeChakra].name}
+            draftLevel={draftLevel}
+            setDraftLevel={setDraftLevel}
+            draftNote={draftNote}
+            setDraftNote={setDraftNote}
+            onSave={() => updateChakra(activeChakra, { level: draftLevel, note: draftNote })}
+            onReset={() => {
+              setDraftLevel(state.chakras[activeChakra].level)
+              setDraftNote((state.chakras[activeChakra] as any).note || '')
+            }}
+            className="md:hidden rounded-2xl bg-neutral-900 border border-white/20 p-4 shadow-2xl"
+          />
         </motion.div>
 
         {/* Middle Column: Stats & Journal */}
@@ -140,12 +186,12 @@ function ChakraDashboard({ onBack }: ChakraDashboardProps) {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.1 }}
-          className="lg:col-span-5 h-full flex flex-col gap-6"
+          className="lg:col-span-5 lg:h-full flex flex-col gap-6"
         >
-          <div className="h-[45%]">
+          <div className="lg:h-[45%]">
             <EnergyMap lang={lang === 'ru' ? 'ru' : 'en'} />
           </div>
-          <div className="h-[55%]">
+          <div className="lg:h-[55%]">
             <EnergyJournal lang={lang === 'ru' ? 'ru' : 'en'} />
           </div>
         </motion.div>
@@ -155,7 +201,7 @@ function ChakraDashboard({ onBack }: ChakraDashboardProps) {
           initial={{ opacity: 0, x: 20 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ delay: 0.2 }}
-          className="lg:col-span-3 h-full"
+          className="lg:col-span-3 lg:h-full"
         >
           <RitualGenerator lang={lang === 'ru' ? 'ru' : 'en'} />
         </motion.div>

@@ -13,6 +13,8 @@ interface GraphVisualizationProps {
   searchQuery?: string;
   visibleTypes?: Set<string>;
   selectedNodeId?: string | null;
+  externalHighlightNodeIds?: Set<string>;
+  externalHighlightLinkIds?: Set<string>;
   showFlows?: boolean;
   flowSpeed?: number;
   flowIntensity?: number;
@@ -23,6 +25,9 @@ interface GraphVisualizationProps {
   activePlanets?: Set<string>;
   activeElements?: Set<string>;
   activeOfferings?: Set<string>;
+  showFilterBadges?: boolean;
+  maxRenderNodes?: number;
+  labelMode?: 'all' | 'important';
 }
 
 interface D3Node extends Node, d3.SimulationNodeDatum {
@@ -59,6 +64,8 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
   searchQuery = '',
   visibleTypes = new Set(['deity', 'spirit', 'ritual', 'symbol', 'concept', 'place', 'creature', 'artifact', 'spell', 'sigil']),
   selectedNodeId = null,
+  externalHighlightNodeIds,
+  externalHighlightLinkIds,
   showFlows = true,
   flowSpeed = 1,
   flowIntensity = 1,
@@ -68,11 +75,15 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
   activePantheons = new Set(),
   activePlanets = new Set(),
   activeElements = new Set(),
-  activeOfferings = new Set()
+  activeOfferings = new Set(),
+  showFilterBadges = true,
+  maxRenderNodes = 2000,
+  labelMode = 'important'
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const simulationRef = useRef<d3.Simulation<D3Node, D3Link> | null>(null);
+  const simulationKeyRef = useRef<string>('');
   const nodePositionsRef = useRef<Map<string, { x: number, y: number, vx: number, vy: number }>>(new Map());
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
@@ -93,12 +104,17 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
   }, []);
 
   const filteredData = useMemo(() => {
+    const allPantheons = activePantheons.has('*')
+    const allPlanets = activePlanets.has('*')
+    const allElements = activeElements.has('*')
+    const allOfferings = activeOfferings.has('*')
+
     const nodes = data.nodes.filter(n => {
       if (!visibleTypes.has(n.type)) return false;
-      if (activePantheons.size > 0 && (!n.pantheon || !activePantheons.has(n.pantheon))) return false;
-      if (activePlanets.size > 0 && (!n.planet || !activePlanets.has(n.planet))) return false;
-      if (activeElements.size > 0 && (!n.element || !activeElements.has(n.element))) return false;
-      if (activeOfferings.size > 0 && (!n.offerings || !n.offerings.some(o => activeOfferings.has(o)))) return false;
+      if (activePantheons.size > 0 && !allPantheons && (!n.pantheon || !activePantheons.has(n.pantheon))) return false;
+      if (activePlanets.size > 0 && !allPlanets && (!n.planet || !activePlanets.has(n.planet))) return false;
+      if (activeElements.size > 0 && !allElements && (!n.element || !activeElements.has(n.element))) return false;
+      if (activeOfferings.size > 0 && !allOfferings && (!n.offerings || !n.offerings.some(o => activeOfferings.has(o)))) return false;
       return true;
     });
     const nodeIds = new Set(nodes.map(n => n.id));
@@ -140,7 +156,88 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       })),
       links: links.map(l => ({ ...l }))
     };
-  }, [data, visibleTypes]);
+  }, [activeElements, activeOfferings, activePantheons, activePlanets, data, visibleTypes]);
+
+  const renderData = useMemo(() => {
+    if (filteredData.nodes.length <= maxRenderNodes) return filteredData
+
+    const adjacency = new Map<string, string[]>()
+    const addAdj = (a: string, b: string) => {
+      const arr = adjacency.get(a)
+      if (arr) arr.push(b)
+      else adjacency.set(a, [b])
+    }
+
+    filteredData.links.forEach(l => {
+      const s = typeof l.source === 'string' ? l.source : (l.source as any).id
+      const t = typeof l.target === 'string' ? l.target : (l.target as any).id
+      addAdj(s, t)
+      addAdj(t, s)
+    })
+
+    const keep = new Set<string>()
+    const addId = (id: string) => {
+      if (keep.size >= maxRenderNodes) return
+      keep.add(id)
+    }
+
+    const q = searchQuery.trim().toLowerCase()
+    if (q.length >= 2) {
+      for (const n of filteredData.nodes) {
+        if (keep.size >= Math.min(maxRenderNodes, 350)) break
+        const desc = (n.description || '').toLowerCase()
+        const aliases = Array.isArray((n as any).aliases) ? ((n as any).aliases as string[]) : []
+        const tags = Array.isArray((n as any).tags) ? ((n as any).tags as string[]) : []
+        const hit = (
+          n.name.toLowerCase().includes(q) ||
+          n.type.toLowerCase().includes(q) ||
+          desc.includes(q) ||
+          aliases.some(a => a.toLowerCase().includes(q)) ||
+          tags.some(t => t.toLowerCase().includes(q))
+        )
+        if (hit) addId(n.id)
+      }
+    }
+
+    if (selectedNodeId) {
+      addId(selectedNodeId)
+      const queue: Array<{ id: string; depth: number }> = [{ id: selectedNodeId, depth: 0 }]
+      const seen = new Set<string>([selectedNodeId])
+      while (queue.length && keep.size < maxRenderNodes) {
+        const cur = queue.shift()!
+        const nextDepth = cur.depth + 1
+        if (nextDepth > 2) continue
+        const neighbors = adjacency.get(cur.id) || []
+        for (const nb of neighbors) {
+          if (keep.size >= maxRenderNodes) break
+          addId(nb)
+          if (!seen.has(nb)) {
+            seen.add(nb)
+            queue.push({ id: nb, depth: nextDepth })
+          }
+        }
+      }
+    }
+
+    externalHighlightNodeIds?.forEach(id => addId(id))
+
+    if (keep.size < maxRenderNodes) {
+      const ranked = [...filteredData.nodes].sort((a, b) => ((b.influence || 0) - (a.influence || 0)))
+      for (const n of ranked) {
+        if (keep.size >= maxRenderNodes) break
+        addId(n.id)
+      }
+    }
+
+    const nodes = filteredData.nodes.filter(n => keep.has(n.id))
+    const nodeIds = new Set(nodes.map(n => n.id))
+    const links = filteredData.links.filter(l => {
+      const s = typeof l.source === 'string' ? l.source : (l.source as any).id
+      const t = typeof l.target === 'string' ? l.target : (l.target as any).id
+      return nodeIds.has(s) && nodeIds.has(t)
+    })
+    return { nodes, links }
+  }, [externalHighlightNodeIds, filteredData, maxRenderNodes, searchQuery, selectedNodeId])
 
   const highlights = useMemo(() => {
     const highlightedNodeIds = new Set<string>();
@@ -149,7 +246,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
 
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase();
-      const matchedNodes = filteredData.nodes.filter(n => {
+      const matchedNodes = renderData.nodes.filter(n => {
         const desc = (n.description || '').toLowerCase();
         const aliases = Array.isArray((n as any).aliases) ? ((n as any).aliases as string[]) : [];
         const tags = Array.isArray((n as any).tags) ? ((n as any).tags as string[]) : [];
@@ -163,7 +260,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       });
       matchedNodes.forEach(node => {
         highlightedNodeIds.add(node.id);
-        filteredData.links.forEach(link => {
+        renderData.links.forEach(link => {
           const sourceId = typeof link.source === 'string' ? link.source : (link.source as any).id;
           const targetId = typeof link.target === 'string' ? link.target : (link.target as any).id;
           if (sourceId === node.id) { highlightedNodeIds.add(targetId); highlightedLinkIds.add(`${sourceId}-${targetId}-${link.relation}`); }
@@ -174,7 +271,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
 
     if (activeId) {
       highlightedNodeIds.add(activeId);
-      filteredData.links.forEach(link => {
+      renderData.links.forEach(link => {
         const sourceId = typeof link.source === 'string' ? link.source : (link.source as any).id;
         const targetId = typeof link.target === 'string' ? link.target : (link.target as any).id;
         if (sourceId === activeId) { highlightedNodeIds.add(targetId); highlightedLinkIds.add(`${sourceId}-${targetId}-${link.relation}`); }
@@ -183,10 +280,18 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
     }
 
     return { nodes: highlightedNodeIds, links: highlightedLinkIds };
-  }, [filteredData, searchQuery, selectedNodeId]);
+  }, [renderData, searchQuery, selectedNodeId]);
+
+  const effectiveHighlights = useMemo(() => {
+    const nodes = new Set<string>(highlights.nodes)
+    const links = new Set<string>(highlights.links)
+    externalHighlightNodeIds?.forEach(id => nodes.add(id))
+    externalHighlightLinkIds?.forEach(id => links.add(id))
+    return { nodes, links }
+  }, [externalHighlightLinkIds, externalHighlightNodeIds, highlights.links, highlights.nodes])
 
   useEffect(() => {
-    if (!svgRef.current || !filteredData.nodes.length) {
+    if (!svgRef.current || !renderData.nodes.length) {
       d3.select(svgRef.current).selectAll("*").remove();
       return;
     }
@@ -202,13 +307,22 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         }
       });
 
-    if (simulationRef.current && simulationRef.current.nodes().length === filteredData.nodes.length) {
+    const nodesKey = renderData.nodes.map(n => n.id).join('|')
+    const linksKey = String(renderData.links.length)
+    const simKey = `${nodesKey}::${linksKey}`
+
+    if (simulationRef.current && simulationKeyRef.current === simKey) {
       simulationRef.current
         .force("x", d3.forceX(width / 2).strength(0.05))
         .force("y", d3.forceY(height / 2).strength(0.05))
-        .alpha(0.3)
+        .alpha(0.15)
         .restart();
       return;
+    }
+
+    if (simulationRef.current) {
+      simulationRef.current.stop()
+      simulationRef.current = null
     }
 
     svg.selectAll("*").remove();
@@ -221,7 +335,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
     zoomRef.current = zoom;
     svg.call(zoom);
 
-    const nodes: D3Node[] = filteredData.nodes.map(d => {
+    const nodes: D3Node[] = renderData.nodes.map(d => {
       const pos = nodePositionsRef.current.get(d.id);
       return {
         ...d,
@@ -231,16 +345,27 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         vy: pos?.vy ?? 0
       };
     });
-    const links: D3Link[] = filteredData.links.map(d => ({ source: d.source, target: d.target, relation: d.relation }));
+    const links: D3Link[] = renderData.links.map(d => ({ source: d.source, target: d.target, relation: d.relation, strength: (d as any).strength }));
+
+    const nodeCount = nodes.length
+    const enableFlows = showFlows && nodeCount <= 1200
+    const linkDistance = nodeCount >= 1200 ? 80 : nodeCount >= 700 ? 110 : 160
+    const chargeStrength = nodeCount >= 1200 ? -70 : nodeCount >= 700 ? -140 : -380
+    const collideBase = nodeCount >= 1200 ? 18 : nodeCount >= 700 ? 26 : 40
+    const collideFactor = nodeCount >= 1200 ? 1.0 : nodeCount >= 700 ? 1.6 : 2.5
 
     const simulation = d3.forceSimulation<D3Node>(nodes)
-      .force("link", d3.forceLink<D3Node, D3Link>(links).id(d => d.id).distance(160))
-      .force("charge", d3.forceManyBody().strength(-400))
+      .velocityDecay(nodeCount >= 700 ? 0.55 : 0.4)
+      .alphaDecay(nodeCount >= 700 ? 0.06 : 0.035)
+      .alphaMin(0.02)
+      .force("link", d3.forceLink<D3Node, D3Link>(links).id(d => d.id).distance(linkDistance))
+      .force("charge", d3.forceManyBody().strength(chargeStrength))
       .force("x", d3.forceX(width / 2).strength(0.05))
       .force("y", d3.forceY(height / 2).strength(0.05))
-      .force("collision", d3.forceCollide<D3Node>().radius(d => 40 + (d.degree || 0) * 2.5));
+      .force("collision", d3.forceCollide<D3Node>().radius(d => collideBase + (d.degree || 0) * collideFactor));
 
     simulationRef.current = simulation;
+    simulationKeyRef.current = simKey;
 
     svg.append("defs").append("marker")
       .attr("id", "arrowhead")
@@ -257,7 +382,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       const source = d.source as D3Node;
       const target = d.target as D3Node;
       const id = `${source.id}-${target.id}-${d.relation}`;
-      if (highlights.nodes.size > 0) return highlights.links.has(id) ? "#f97316" : "#111";
+      if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.links.has(id) ? "#f97316" : "#111";
       const typePair = [source.type, target.type].sort().join('-');
       const typeColors: Record<string, string> = {
         'deity-ritual': "#f43f5e", 'spirit-symbol': "#a855f7",
@@ -278,13 +403,13 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       .attr("stroke-opacity", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.nodes.size > 0) return highlights.links.has(id) ? 0.8 : 0.03;
+        if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.links.has(id) ? 0.85 : 0.03;
         return 0.3;
       })
       .attr("stroke-width", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.links.has(id)) return 3;
+        if (effectiveHighlights.links.has(id)) return 3;
         if (d.strength === 'strong') return 2.5;
         if (d.strength === 'medium') return 1.5;
         if (d.strength === 'weak') return 0.5;
@@ -305,26 +430,24 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       });
 
     const flow = linkGroup.selectAll(".flow-line")
-      .data(showFlows ? links : [])
+      .data(enableFlows ? links : [])
       .join("line")
       .attr("class", "flow-line")
       .attr("stroke", d => getLinkColor(d))
       .attr("stroke-width", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const isKey = source.isPowerCenter || target.isPowerCenter || source.isKeyRitual || target.isKeyRitual;
-        const isHovered = hoveredNodeId === source.id || hoveredNodeId === target.id;
         const base = 1.5 * flowThickness;
-        return (isKey ? base * 2 : base) * (isHovered ? 1.5 : 1);
+        return isKey ? base * 2 : base;
       })
       .attr("stroke-dasharray", "4, 12")
       .attr("stroke-opacity", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const isKey = source.isPowerCenter || target.isPowerCenter || source.isKeyRitual || target.isKeyRitual;
-        const isHovered = hoveredNodeId === source.id || hoveredNodeId === target.id;
-        if (hideWeakFlows && !isKey && !isHovered) return 0;
+        if (hideWeakFlows && !isKey) return 0;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.nodes.size > 0 && !highlights.links.has(id)) return 0;
-        return (isKey ? 0.8 : 0.4) * flowIntensity * (isHovered ? 1.2 : 1);
+        if (effectiveHighlights.nodes.size > 0 && !effectiveHighlights.links.has(id)) return 0;
+        return (isKey ? 0.8 : 0.4) * flowIntensity;
       })
       .style("filter", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
@@ -336,8 +459,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
     flow.each(function(d) {
       const source = d.source as D3Node; const target = d.target as D3Node;
       const isKey = source.isPowerCenter || target.isPowerCenter || source.isKeyRitual || target.isKeyRitual;
-      const isHovered = hoveredNodeId === source.id || hoveredNodeId === target.id;
-      const speed = (isKey ? 2 : 1) * flowSpeed * (isHovered ? 1.5 : 1);
+      const speed = (isKey ? 2 : 1) * flowSpeed;
       const duration = 20 / speed;
       d3.select(this).append("animate")
         .attr("attributeName", "stroke-dashoffset")
@@ -346,24 +468,28 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         .attr("repeatCount", "indefinite");
     });
 
-    const linkText = g.append("g")
-      .selectAll("text").data(links).join("text")
-      .attr("font-size", "9px").attr("fill", "#888")
-      .attr("text-anchor", "middle").attr("dy", -5)
-      .attr("opacity", d => {
-        const source = d.source as D3Node; const target = d.target as D3Node;
-        const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.nodes.size > 0) return highlights.links.has(id) ? 1 : 0.02;
-        return 0.7;
-      })
-      .text(d => getRelationLabel(d.relation, lang));
+    const shouldRenderLinkText = nodeCount <= 650
+    const linkText = shouldRenderLinkText
+      ? g.append("g")
+          .selectAll("text").data(links).join("text")
+          .attr("class", "link-label")
+          .attr("font-size", "9px").attr("fill", "#888")
+          .attr("text-anchor", "middle").attr("dy", -5)
+          .attr("opacity", d => {
+            const source = d.source as D3Node; const target = d.target as D3Node;
+            const id = `${source.id}-${target.id}-${d.relation}`;
+            if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.links.has(id) ? 1 : 0.02;
+            return 0.7;
+          })
+          .text(d => getRelationLabel(d.relation, lang))
+      : null;
 
     const node = g.append("g")
       .selectAll("g").data(nodes).join("g")
       .attr("class", "node-group")
       .style("cursor", "pointer")
       .attr("opacity", d => {
-        if (highlights.nodes.size > 0) return highlights.nodes.has(d.id) ? 1 : 0.1;
+        if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.nodes.has(d.id) ? 1 : 0.1;
         return 1;
       })
       .on("mouseenter", (event, d) => { setHoveredNodeId(d.id); })
@@ -384,22 +510,66 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       .attr("r", d => 12 + (d.degree || 0) * 2.5)
       .attr("fill", d => COLORS[d.type] || "#999")
       .attr("stroke", d => {
-        if (highlights.nodes.has(d.id)) return "#fff";
+        if (effectiveHighlights.nodes.has(d.id)) return "#fff";
         if (d.isPowerCenter) return "rgba(255,255,255,0.8)";
         if (d.isKeyRitual) return "rgba(168,85,247,0.8)";
         return "rgba(255,255,255,0.3)";
       })
       .attr("stroke-width", d => {
-        if (highlights.nodes.has(d.id)) return 4;
+        if (effectiveHighlights.nodes.has(d.id)) return 4;
         if (d.isPowerCenter || d.isKeyRitual) return 3;
         return 2;
       })
       .style("filter", d => {
-        if (highlights.nodes.has(d.id)) return `drop-shadow(0 0 12px ${COLORS[d.type]})`;
+        if (effectiveHighlights.nodes.has(d.id)) return `drop-shadow(0 0 12px ${COLORS[d.type]})`;
         if (d.isPowerCenter) return `drop-shadow(0 0 8px ${COLORS[d.type]}88)`;
         if (d.isKeyRitual) return `drop-shadow(0 0 8px rgba(168,85,247,0.5))`;
         return "none";
       });
+
+    if (showFilterBadges && (activePantheons.size > 0 || activePlanets.size > 0 || activeElements.size > 0 || activeOfferings.size > 0)) {
+      const allPantheons = activePantheons.has('*')
+      const allPlanets = activePlanets.has('*')
+      const allElements = activeElements.has('*')
+      const allOfferings = activeOfferings.has('*')
+      const badgeColor = {
+        pantheon: "#a855f7",
+        planet: "#eab308",
+        element: "#3b82f6",
+        offering: "#10b981",
+      }
+
+      node.each(function(d) {
+        const r = 12 + (d.degree || 0) * 2.5
+        const badges: Array<{ color: string; label: string }> = []
+        if (d.pantheon && (allPantheons || activePantheons.has(d.pantheon))) badges.push({ color: badgeColor.pantheon, label: "P" })
+        if (d.planet && (allPlanets || activePlanets.has(d.planet))) badges.push({ color: badgeColor.planet, label: "L" })
+        if (d.element && (allElements || activeElements.has(d.element))) badges.push({ color: badgeColor.element, label: "E" })
+        if (Array.isArray((d as any).offerings) && (allOfferings || (d as any).offerings.some((o: string) => activeOfferings.has(o)))) badges.push({ color: badgeColor.offering, label: "O" })
+        if (badges.length === 0) return
+
+        const gSel = d3.select(this)
+        badges.slice(0, 3).forEach((b, idx) => {
+          const x = -r + 6 + idx * 10
+          const y = -r - 6
+          gSel.append("circle")
+            .attr("cx", x)
+            .attr("cy", y)
+            .attr("r", 5.5)
+            .attr("fill", "rgba(0,0,0,0.6)")
+            .attr("stroke", b.color)
+            .attr("stroke-width", 1.5)
+          gSel.append("text")
+            .attr("x", x)
+            .attr("y", y + 3.2)
+            .attr("text-anchor", "middle")
+            .attr("font-size", "7px")
+            .attr("font-weight", "800")
+            .attr("fill", b.color)
+            .text(b.label)
+        })
+      })
+    }
 
     node.filter(d => d.type === 'sigil' && !!(d as any).image_url).each(function(d) {
       const r = 12 + (d.degree || 0) * 2.5;
@@ -424,10 +594,16 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
       .attr("y", 4)
       .attr("fill", "#eee")
       .attr("font-size", d => (14 + (d.degree || 0) * 0.8) + "px")
-      .attr("font-weight", d => highlights.nodes.has(d.id) ? "800" : "500")
+      .attr("font-weight", d => effectiveHighlights.nodes.has(d.id) ? "800" : "500")
       .attr("paint-order", "stroke")
       .attr("stroke", "#000").attr("stroke-width", "4px")
       .attr("stroke-linecap", "round").attr("stroke-linejoin", "round")
+      .attr("opacity", d => {
+        if (labelMode === 'all') return 1
+        if (effectiveHighlights.nodes.has(d.id)) return 1
+        if (d.isPowerCenter || d.isKeyRitual) return 1
+        return (d.degree || 0) >= 6 ? 1 : 0
+      })
       .text(d => d.name);
 
     simulation.on("tick", () => {
@@ -443,8 +619,8 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         .attr("x1", d => (d.source as D3Node).x!).attr("y1", d => (d.source as D3Node).y!)
         .attr("x2", d => (d.target as D3Node).x!).attr("y2", d => (d.target as D3Node).y!);
       linkText
-        .attr("x", d => ((d.source as D3Node).x! + (d.target as D3Node).x!) / 2)
-        .attr("y", d => ((d.source as D3Node).y! + (d.target as D3Node).y!) / 2);
+        ?.attr("x", d => ((d.source as D3Node).x! + (d.target as D3Node).x!) / 2)
+        ?.attr("y", d => ((d.source as D3Node).y! + (d.target as D3Node).y!) / 2);
       node.attr("transform", d => `translate(${d.x},${d.y})`);
     });
 
@@ -469,7 +645,7 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         simulationRef.current = null;
       }
     };
-  }, [filteredData, data.links, data.nodes, onLinkClick, onNodeClick, debouncedDimensions, lang]);
+  }, [activeElements, activeOfferings, activePantheons, activePlanets, data.links, data.nodes, debouncedDimensions, lang, onLinkClick, onNodeClick, renderData, showFilterBadges, showFlows]);
 
   useEffect(() => {
     if (!svgRef.current || !zoomRef.current || !selectedNodeId) return;
@@ -489,43 +665,53 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
 
     svg.selectAll<SVGGElement, D3Node>("g.node-group")
       .attr("opacity", d => {
-        if (highlights.nodes.size > 0) return highlights.nodes.has(d.id) ? 1 : 0.1;
+        if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.nodes.has(d.id) ? 1 : 0.1;
         return 1;
       });
 
     svg.selectAll<SVGCircleElement, D3Node>("g.node-group circle")
       .attr("stroke", d => {
-        if (highlights.nodes.has(d.id)) return "#fff";
+        if (effectiveHighlights.nodes.has(d.id)) return "#fff";
         if (d.isPowerCenter) return "rgba(255,255,255,0.8)";
         if (d.isKeyRitual) return "rgba(168,85,247,0.8)";
         return "rgba(255,255,255,0.3)";
       })
       .attr("stroke-width", d => {
-        if (highlights.nodes.has(d.id)) return 4;
+        if (effectiveHighlights.nodes.has(d.id)) return 4;
         if (d.isPowerCenter || d.isKeyRitual) return 3;
         return 2;
       })
       .style("filter", d => {
-        if (highlights.nodes.has(d.id)) return `drop-shadow(0 0 12px ${COLORS[d.type]})`;
+        if (effectiveHighlights.nodes.has(d.id)) return `drop-shadow(0 0 12px ${COLORS[d.type]})`;
         if (d.isPowerCenter) return `drop-shadow(0 0 8px ${COLORS[d.type]}88)`;
         if (d.isKeyRitual) return `drop-shadow(0 0 8px rgba(168,85,247,0.5))`;
         return "none";
       });
 
     svg.selectAll<SVGTextElement, D3Node>("g.node-group text")
-      .attr("font-weight", d => highlights.nodes.has(d.id) ? "800" : "500");
+      .attr("font-weight", d => effectiveHighlights.nodes.has(d.id) ? "800" : "500")
+      .attr("opacity", d => {
+        if (labelMode === 'all') return 1
+        if (effectiveHighlights.nodes.has(d.id)) return 1
+        if (d.isPowerCenter || d.isKeyRitual) return 1
+        return (d.degree || 0) >= 6 ? 1 : 0
+      });
 
     svg.selectAll<SVGLineElement, D3Link>(".base-line")
       .attr("stroke-opacity", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.nodes.size > 0) return highlights.links.has(id) ? 0.8 : 0.03;
+        if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.links.has(id) ? 0.85 : 0.03;
         return 0.3;
       })
       .attr("stroke-width", d => {
         const source = d.source as D3Node; const target = d.target as D3Node;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        return highlights.links.has(id) ? 3 : 1;
+        if (effectiveHighlights.links.has(id)) return 3
+        if (d.strength === 'strong') return 2.5
+        if (d.strength === 'medium') return 1.5
+        if (d.strength === 'weak') return 0.5
+        return 1
       });
 
     svg.selectAll<SVGLineElement, D3Link>(".flow-line")
@@ -542,10 +728,27 @@ const GraphVisualization: React.FC<GraphVisualizationProps> = ({
         const isHovered = hoveredNodeId === source.id || hoveredNodeId === target.id;
         if (hideWeakFlows && !isKey && !isHovered) return 0;
         const id = `${source.id}-${target.id}-${d.relation}`;
-        if (highlights.nodes.size > 0 && !highlights.links.has(id)) return 0;
+        if (effectiveHighlights.nodes.size > 0 && !effectiveHighlights.links.has(id)) return 0;
         return (isKey ? 0.8 : 0.4) * flowIntensity * (isHovered ? 1.2 : 1);
       });
-  }, [highlights, hoveredNodeId, flowIntensity, flowThickness, hideWeakFlows]);
+    
+    svg.selectAll<SVGTextElement, D3Link>(".link-label")
+      .attr("opacity", d => {
+        const source = d.source as D3Node; const target = d.target as D3Node;
+        const id = `${source.id}-${target.id}-${d.relation}`;
+        if (effectiveHighlights.nodes.size > 0) return effectiveHighlights.links.has(id) ? 1 : 0.02;
+        return 0.7;
+      });
+    
+    svg.selectAll<SVGLineElement, D3Link>(".flow-line").each(function(d) {
+      const source = d.source as D3Node; const target = d.target as D3Node;
+      const isKey = source.isPowerCenter || target.isPowerCenter || source.isKeyRitual || target.isKeyRitual;
+      const isHovered = hoveredNodeId === source.id || hoveredNodeId === target.id;
+      const speed = (isKey ? 2 : 1) * flowSpeed * (isHovered ? 1.5 : 1);
+      const duration = 20 / speed;
+      d3.select(this).select("animate").attr("dur", `${duration}s`);
+    });
+  }, [effectiveHighlights, hoveredNodeId, flowIntensity, flowSpeed, flowThickness, hideWeakFlows, labelMode]);
 
   const handleZoomIn = () => {
     if (svgRef.current && zoomRef.current) d3.select(svgRef.current).transition().call(zoomRef.current.scaleBy, 1.5);

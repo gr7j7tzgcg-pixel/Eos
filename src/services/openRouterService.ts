@@ -168,9 +168,16 @@ function getRateLimitSnapshot(res: Response) {
 function extractJSON(raw: string): string {
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) return fenced[1].trim();
-  const first = raw.indexOf("{");
-  const last = raw.lastIndexOf("}");
-  if (first !== -1 && last > first) return raw.slice(first, last + 1);
+  const firstObj = raw.indexOf("{");
+  const lastObj = raw.lastIndexOf("}");
+  const firstArr = raw.indexOf("[");
+  const lastArr = raw.lastIndexOf("]");
+
+  if (firstArr !== -1 && lastArr > firstArr && (firstObj === -1 || firstArr < firstObj)) {
+    return raw.slice(firstArr, lastArr + 1);
+  }
+  if (firstObj !== -1 && lastObj > firstObj) return raw.slice(firstObj, lastObj + 1);
+  if (firstArr !== -1 && lastArr > firstArr) return raw.slice(firstArr, lastArr + 1);
   return raw.trim();
 }
 
@@ -337,6 +344,35 @@ function parseLinksJsonWithRecovery(rawCandidate: string): Link[] {
   }
 
   throw new Error("Unable to recover valid links JSON");
+}
+
+function parseJsonArrayWithRecovery(rawCandidate: string): unknown[] {
+  const candidate = rawCandidate.replace(/^\uFEFF/, "").trim()
+  const attempts: string[] = []
+
+  attempts.push(candidate)
+  attempts.push(removeTrailingCommaLikeArtifacts(candidate))
+  attempts.push(autoCloseJsonFragment(candidate))
+
+  const firstArr = candidate.indexOf("[")
+  const lastArr = candidate.lastIndexOf("]")
+  if (firstArr !== -1 && lastArr > firstArr) {
+    const sliced = candidate.slice(firstArr, lastArr + 1)
+    attempts.push(sliced)
+    attempts.push(removeTrailingCommaLikeArtifacts(sliced))
+    attempts.push(autoCloseJsonFragment(sliced))
+  }
+
+  for (const attempt of attempts) {
+    try {
+      const parsed = JSON.parse(attempt)
+      if (Array.isArray(parsed)) return parsed
+    } catch {
+      // try next strategy
+    }
+  }
+
+  throw new Error("Unable to recover valid JSON array")
 }
 
 async function extractMissingLinksFallback(
@@ -562,6 +598,12 @@ Schema: {
 }
 `;
 
+function detectQueryLanguage(text: string, fallback: "en" | "ru" = "en"): "en" | "ru" {
+  if (/[а-яА-ЯёЁ]/.test(text)) return "ru"
+  if (/[a-zA-Z]/.test(text)) return "en"
+  return fallback
+}
+
 function slugifyId(input: string): string {
   return input
     .toLowerCase()
@@ -616,21 +658,36 @@ export async function suggestConnections(
   allNodes: Node[],
   language: "en" | "ru" = "en"
 ): Promise<{ targetId: string; relation: string; reason: string; strength: string }[]> {
+  const resolvedLanguage = detectQueryLanguage(node.name + " " + (node.description || ""), language)
   const contextNodes = allNodes
     .filter(n => n.id !== node.id)
     .map(n => `${n.name} (${n.type}) [id:${n.id}]`)
     .slice(0, 50)
     .join(", ");
 
-  const prompt = `
-    You are an esoteric knowledge graph assistant.
-    Analyze the entity "${node.name}" (${node.type}, ${node.description || ''}) and the following existing nodes:
-    ${contextNodes}
+  const prompt = resolvedLanguage === "ru"
+    ? `Ты — ассистент по эзотерической базе знаний и графам связей.
+Проанализируй сущность "${node.name}" (${node.type}, ${node.description || ""}) и список существующих узлов:
+${contextNodes}
 
-    Suggest 1-3 highly relevant connections between "${node.name}" and the existing nodes that are NOT explicitly obvious but meaningful in occult practice (e.g. correspondences, mythological links).
+Предложи 1–3 новых осмысленных связи между "${node.name}" и существующими узлами. Связи должны быть уместны в оккультной/алхимической практике (соответствия, символика, мифологические и ритуальные связи) и НЕ быть совсем очевидными повторениями.
 
-    Return JSON array: [{ "targetId": "id_from_list", "relation": "associated_with", "reason": "short explanation", "strength": "medium" }]
-  `;
+Верни ТОЛЬКО JSON-массив:
+[{ "targetId": "id_from_list", "relation": "associated_with", "reason": "краткое объяснение на русском", "strength": "medium" }]
+
+relation: associated_with|controls|appears_in|teaches|symbol_of
+strength: weak|medium|strong|personal`
+    : `You are an esoteric knowledge graph assistant.
+Analyze the entity "${node.name}" (${node.type}, ${node.description || ""}) and the following existing nodes:
+${contextNodes}
+
+Suggest 1–3 new meaningful connections between "${node.name}" and existing nodes. The suggestions must be relevant in occult/alchemical practice (correspondences, symbolism, mythic/ritual links) and not trivial duplicates.
+
+Return ONLY a JSON array:
+[{ "targetId": "id_from_list", "relation": "associated_with", "reason": "short explanation in English", "strength": "medium" }]
+
+relation: associated_with|controls|appears_in|teaches|symbol_of
+strength: weak|medium|strong|personal`
 
   try {
     const raw = await fetchWithFallback({
@@ -639,11 +696,86 @@ export async function suggestConnections(
       max_tokens: 600,
     });
     const jsonStr = extractJSON(raw);
-    return JSON.parse(jsonStr);
+    return parseJsonArrayWithRecovery(jsonStr) as any;
   } catch (e) {
     console.error("Failed to suggest connections", e);
     return [];
   }
+}
+
+export function suggestConnectionsLocal(
+  node: Node,
+  allNodes: Node[],
+  existingLinks: Link[] = [],
+  language: "en" | "ru" = "en"
+): { targetId: string; relation: string; reason: string; strength: string }[] {
+  const connected = new Set<string>()
+  existingLinks.forEach(l => {
+    const s = String(l.source)
+    const t = String(l.target)
+    if (s === node.id) connected.add(t)
+    if (t === node.id) connected.add(s)
+  })
+
+  const nodeTags = new Set((node.tags || []).map(t => String(t).toLowerCase()))
+  const nodeOfferings = new Set((((node as any).offerings || []) as any[]).map((o: any) => String(o).toLowerCase()))
+  const nodeDesc = String(node.description || "").toLowerCase()
+
+  const scored = allNodes
+    .filter(n => n.id !== node.id)
+    .filter(n => !connected.has(n.id))
+    .map(n => {
+      let score = 0
+      const reasons: string[] = []
+
+      if (node.pantheon && (n as any).pantheon && String(node.pantheon) === String((n as any).pantheon)) {
+        score += 4
+        reasons.push(language === "ru" ? `общий пантеон: ${node.pantheon}` : `same pantheon: ${node.pantheon}`)
+      }
+      if ((node as any).planet && (n as any).planet && String((node as any).planet) === String((n as any).planet)) {
+        score += 3
+        reasons.push(language === "ru" ? `общая планета: ${(node as any).planet}` : `same planet: ${(node as any).planet}`)
+      }
+      if ((node as any).element && (n as any).element && String((node as any).element) === String((n as any).element)) {
+        score += 3
+        reasons.push(language === "ru" ? `общая стихия: ${(node as any).element}` : `same element: ${(node as any).element}`)
+      }
+
+      const candOfferings = new Set((((n as any).offerings || []) as any[]).map((o: any) => String(o).toLowerCase()))
+      let offeringHits = 0
+      nodeOfferings.forEach(o => { if (candOfferings.has(o)) offeringHits++ })
+      if (offeringHits > 0) {
+        score += Math.min(4, offeringHits * 2)
+        reasons.push(language === "ru" ? `общие подношения: ${offeringHits}` : `shared offerings: ${offeringHits}`)
+      }
+
+      const candTags = new Set((((n as any).tags || []) as any[]).map((t: any) => String(t).toLowerCase()))
+      let tagHits = 0
+      nodeTags.forEach(t => { if (candTags.has(t)) tagHits++ })
+      if (tagHits > 0) {
+        score += Math.min(3, tagHits)
+        reasons.push(language === "ru" ? `общие теги: ${tagHits}` : `shared tags: ${tagHits}`)
+      }
+
+      const nameLower = String(n.name || "").toLowerCase()
+      if (nameLower && nodeDesc.includes(nameLower)) {
+        score += 1
+        reasons.push(language === "ru" ? "упоминается в описании" : "mentioned in description")
+      }
+
+      if (n.type === "ritual" || node.type === "ritual") score += 1
+
+      return { id: n.id, score, reasons }
+    })
+    .filter(x => x.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+
+  return scored.map(s => {
+    const strength = s.score >= 7 ? "strong" : s.score >= 4 ? "medium" : "weak"
+    const reason = s.reasons.slice(0, 3).join("; ")
+    return { targetId: s.id, relation: "associated_with", reason, strength }
+  })
 }
 
 export async function extractGraph(
@@ -653,8 +785,9 @@ export async function extractGraph(
   ritualName?: string,
   existingNodes: Node[] = []
 ): Promise<GraphData> {
+  const resolvedLanguage = detectQueryLanguage(text, language)
   const langInstruction =
-    language === "ru"
+    resolvedLanguage === "ru"
       ? "Extract entity names in Russian. Use nominative case (именительный падеж)."
       : "Extract entity names in English.";
 
@@ -688,7 +821,7 @@ export async function extractGraph(
     const expectedMinLinks = Math.max(3, Math.floor(parsed.nodes.length * 0.2));
     if (parsed.nodes.length >= 8 && parsed.links.length < expectedMinLinks) {
       try {
-        const repairedLinks = await extractMissingLinksFallback(text, parsed.nodes, language, isRitual, ritualName);
+        const repairedLinks = await extractMissingLinksFallback(text, parsed.nodes, resolvedLanguage, isRitual, ritualName);
         const existing = new Set(parsed.links.map((l) => `${l.source}|${l.target}|${l.relation}`));
         repairedLinks.forEach((l) => {
           const key = `${l.source}|${l.target}|${l.relation}`;

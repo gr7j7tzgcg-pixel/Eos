@@ -59,7 +59,7 @@ export function FloatingLanguageSwitcher() {
       <button
         onClick={() => setIsOpen(!isOpen)}
         className={`
-          flex items-center justify-center w-12 h-12 rounded-full 
+          flex items-center justify-center w-10 h-10 rounded-full 
           bg-background/80 backdrop-blur-md border border-primary/30 
           shadow-xl hover:shadow-primary/20 hover:scale-105 hover:border-primary/60
           transition-all duration-300 group mb-16 lg:mb-0
@@ -67,7 +67,7 @@ export function FloatingLanguageSwitcher() {
         `}
         title="Change Language"
       >
-        <Globe className={`w-6 h-6 text-foreground/80 group-hover:text-primary transition-colors ${isOpen ? 'text-primary animate-spin-slow' : ''}`} />
+        <Globe className={`w-5 h-5 text-foreground/80 group-hover:text-primary transition-colors ${isOpen ? 'text-primary animate-spin-slow' : ''}`} />
       </button>
     </div>
   )

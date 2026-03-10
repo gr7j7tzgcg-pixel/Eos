@@ -312,7 +312,7 @@ export function EnergyBody3D({ chakras, lang = 'en', scanTrigger = 0, bodyVarian
     : CHAKRA_INFO[selected].name
 
   return (
-    <div className="w-full h-[500px] rounded-xl overflow-hidden bg-black/40 border border-white/10 relative">
+    <div className="w-full h-[380px] sm:h-[420px] md:h-[500px] rounded-xl overflow-hidden bg-black/40 border border-white/10 relative">
       <Canvas camera={{ position: [0, 0, 7.6], fov: 49 }} gl={{ antialias: false, powerPreference: 'high-performance' }}>
         <ambientLight intensity={0.28} />
         <hemisphereLight intensity={0.22} color="#cfe2ff" groundColor="#140818" />

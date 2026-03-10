@@ -32,3 +32,13 @@ dist-ssr
 # Local duplicate copy (inactive)
 esoterica-os/
 .vercel
+
+# Local tools and auth helpers
+.tools/
+.supabase_access_token
+
+# Preset build outputs
+presets_out/
+
+# Supabase local temp files
+supabase/.temp/

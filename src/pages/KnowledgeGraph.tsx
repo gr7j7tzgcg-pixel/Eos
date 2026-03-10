@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo } from 'react'
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Sparkles, Send, Database, Share2, Info, Loader2, X,
@@ -7,7 +7,7 @@ import {
   FileJson, FileSpreadsheet, Image as ImageIcon, Upload,
   Zap, ChevronDown, Maximize2, Minimize2, RotateCcw
 } from 'lucide-react'
-import { extractGraph, GraphData, Node, Link, suggestConnections } from '../services/openRouterService'
+import { extractGraph, GraphData, Node, Link, suggestConnections, suggestConnectionsLocal } from '../services/openRouterService'
 import { extractGraphLocally } from '../services/localExtract'
 import GraphVisualization from '../components/GraphVisualization'
 import AnalyticsPanel from '../components/AnalyticsPanel'
@@ -25,6 +25,7 @@ import { MythScanService, type MythScanResult } from '../services/MythScanServic
 import { MythReviewUI } from '../components/MythReviewUI'
 
 const STORAGE_KEY = 'esoteric_knowledge_web_v1'
+const HISTORY_KEY = 'esoteric_knowledge_web_history_v1'
 const ALL_TYPES = ['deity', 'spirit', 'ritual', 'symbol', 'concept', 'place', 'creature', 'artifact', 'spell', 'sigil', 'epithet']
 const TYPE_LABELS: Record<string, { en: string; ru: string }> = {
   deity: { en: 'Deity', ru: 'Божество' },
@@ -38,6 +39,13 @@ const TYPE_LABELS: Record<string, { en: string; ru: string }> = {
   spell: { en: 'Spell', ru: 'Заклинание' },
   sigil: { en: 'Sigil', ru: 'Сигилл' },
   epithet: { en: 'Epithet', ru: 'Эпитет' },
+}
+
+type WebHistoryEvent = {
+  id: string
+  date: string
+  kind: 'weave' | 'merge' | 'myth_scan' | 'ai_help' | 'edit' | 'delete' | 'preset_import'
+  summary: string
 }
 
 const PANTHEONS = ['Greek', 'Goetia', 'Egyptian', 'Norse', 'Chaos', 'Folk']
@@ -190,8 +198,43 @@ export function KnowledgeGraph({ user }: Props) {
     const saved = localStorage.getItem(STORAGE_KEY)
     return saved ? JSON.parse(saved) : { nodes: [], links: [] }
   })
+  const [webHistory, setWebHistory] = useState<WebHistoryEvent[]>(() => {
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY)
+      if (!raw) return []
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? (parsed as WebHistoryEvent[]) : []
+    } catch {
+      return []
+    }
+  })
   const [selectedNode, setSelectedNode] = useState<Node | null>(null)
   const [selectedLink, setSelectedLink] = useState<Link | null>(null)
+  const [linkScanOpen, setLinkScanOpen] = useState(false)
+  const [linkScanReport, setLinkScanReport] = useState<null | {
+    nodeId: string
+    outgoing: number
+    incoming: number
+    byRelation: Array<{ relation: Link['relation']; count: number }>
+    byStrength: Array<{ strength: string; count: number }>
+    strongest: Array<{ otherId: string; otherName: string; direction: 'out' | 'in'; relation: Link['relation']; strength?: string }>
+    weakest: Array<{ otherId: string; otherName: string; direction: 'out' | 'in'; relation: Link['relation']; strength?: string }>
+  }>(null)
+  const [linkScanHighlightNodes, setLinkScanHighlightNodes] = useState<Set<string>>(new Set())
+  const [linkScanHighlightLinks, setLinkScanHighlightLinks] = useState<Set<string>>(new Set())
+  const [presetModalOpen, setPresetModalOpen] = useState(false)
+  const [presetLibrary, setPresetLibrary] = useState<GraphData | null>(null)
+  const [presetLibraryError, setPresetLibraryError] = useState<string | null>(null)
+  const [presetMode, setPresetMode] = useState<'merge' | 'replace'>('merge')
+  const [presetDepth, setPresetDepth] = useState(2)
+  const [selectedPresetPacks, setSelectedPresetPacks] = useState<Set<string>>(new Set(['greek']))
+  const [presetRootQuery, setPresetRootQuery] = useState('')
+  const [selectedPresetRoots, setSelectedPresetRoots] = useState<Set<string>>(new Set())
+  const [manualLinkOpen, setManualLinkOpen] = useState(false)
+  const [manualLinkTargetQuery, setManualLinkTargetQuery] = useState('')
+  const [manualLinkTargetId, setManualLinkTargetId] = useState<string | null>(null)
+  const [manualLinkRelation, setManualLinkRelation] = useState<Link['relation']>('associated_with')
+  const [manualLinkStrength, setManualLinkStrength] = useState<'weak' | 'medium' | 'strong' | 'personal'>('medium')
   const [editing, setEditing] = useState(false)
   const [draftName, setDraftName] = useState('')
   const [draftType, setDraftType] = useState<string>('concept')
@@ -202,6 +245,22 @@ export function KnowledgeGraph({ user }: Props) {
   const [draftImageUrl, setDraftImageUrl] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const pushWebHistory = useCallback((event: Omit<WebHistoryEvent, 'id' | 'date'> & { date?: string }) => {
+    setWebHistory((prev) => {
+      const next: WebHistoryEvent = {
+        id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `web_${Date.now()}_${Math.random().toString(16).slice(2)}`,
+        date: event.date || new Date().toISOString(),
+        kind: event.kind,
+        summary: event.summary,
+      }
+      const merged = [next, ...prev].slice(0, 60)
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(merged))
+      } catch {}
+      return merged
+    })
+  }, [])
 
   // Автоматическая синхронизация: при заходе загружаем из Supabase, сохраняем в localStorage, любые изменения пушим обратно
   useEffect(() => {
@@ -221,13 +280,38 @@ export function KnowledgeGraph({ user }: Props) {
     }
   }, [user?.id, lang])
 
+  useEffect(() => {
+    if (!presetModalOpen) return
+    if (presetLibrary || presetLibraryError) return
+
+    let cancelled = false
+    fetch('/presets/knowledge_web_library.json')
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.json()
+      })
+      .then((data) => {
+        if (cancelled) return
+        if (!data?.nodes || !data?.links) throw new Error('Invalid library format')
+        setPresetLibrary(data as GraphData)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setPresetLibraryError(lang === 'ru'
+          ? 'Не удалось загрузить библиотеку пресетов. Проверьте файл public/presets/knowledge_web_library.json'
+          : 'Failed to load preset library. Check public/presets/knowledge_web_library.json')
+      })
+
+    return () => { cancelled = true }
+  }, [lang, presetLibrary, presetLibraryError, presetModalOpen])
+
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [visibleTypes, setVisibleTypes] = useState<Set<string>>(new Set(ALL_TYPES))
-  const [activePantheons, setActivePantheons] = useState<Set<string>>(new Set())
-  const [activePlanets, setActivePlanets] = useState<Set<string>>(new Set())
-  const [activeElements, setActiveElements] = useState<Set<string>>(new Set())
-  const [activeOfferings, setActiveOfferings] = useState<Set<string>>(new Set())
+  const [activePantheons, setActivePantheons] = useState<Set<string>>(new Set(['*']))
+  const [activePlanets, setActivePlanets] = useState<Set<string>>(new Set(['*']))
+  const [activeElements, setActiveElements] = useState<Set<string>>(new Set(['*']))
+  const [activeOfferings, setActiveOfferings] = useState<Set<string>>(new Set(['*']))
   const [showRitualsOnly, setShowRitualsOnly] = useState(false)
   const [showAnalytics, setShowAnalytics] = useState(false)
   const [isRitualMode, setIsRitualMode] = useState(false)
@@ -238,6 +322,41 @@ export function KnowledgeGraph({ user }: Props) {
   const [flowThickness] = useState(1)
   const [hideWeakFlows, setHideWeakFlows] = useState(false)
   const [showVizSettings, setShowVizSettings] = useState(false)
+  const vizStorageKey = useMemo(
+    () => (user?.id ? `esoteric_knowledge_web_viz_${user.id}` : 'esoteric_knowledge_web_viz_guest'),
+    [user?.id]
+  )
+  const [showFilterBadges, setShowFilterBadges] = useState(() => {
+    try {
+      const raw = localStorage.getItem(vizStorageKey)
+      if (!raw) return true
+      const parsed = JSON.parse(raw)
+      return typeof parsed?.showFilterBadges === 'boolean' ? parsed.showFilterBadges : true
+    } catch {
+      return true
+    }
+  })
+  const [labelMode, setLabelMode] = useState<'all' | 'important'>(() => {
+    try {
+      const raw = localStorage.getItem(vizStorageKey)
+      if (!raw) return 'important'
+      const parsed = JSON.parse(raw)
+      return parsed?.labelMode === 'all' ? 'all' : 'important'
+    } catch {
+      return 'important'
+    }
+  })
+  const [maxRenderNodes, setMaxRenderNodes] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(vizStorageKey)
+      if (!raw) return 2000
+      const parsed = JSON.parse(raw)
+      const v = Number(parsed?.maxRenderNodes)
+      return Number.isFinite(v) && v >= 300 ? Math.floor(v) : 2000
+    } catch {
+      return 2000
+    }
+  })
   const [isExpanded, setIsExpanded] = useState(false)
   const [showGuide, setShowGuide] = useState(false)
   const [lastAttempt, setLastAttempt] = useState<WeaveAttempt | null>(null)
@@ -251,11 +370,41 @@ export function KnowledgeGraph({ user }: Props) {
   // Mythology
   const [mythData, setMythData] = useState<MythologyEntity | null>(null)
   const [loadingMyth, setLoadingMyth] = useState(false)
+  const [wikiData, setWikiData] = useState<{ title: string; extract: string; url: string; lang: 'en' | 'ru' } | null>(null)
+  const [wikiOpen, setWikiOpen] = useState(false)
+  const [wikiLoading, setWikiLoading] = useState(false)
+  const [wikiError, setWikiError] = useState<string | null>(null)
+  const wikiScrollRef = useRef<HTMLDivElement | null>(null)
+  const [wikiScrollTop, setWikiScrollTop] = useState(0)
+  const wikiLines = useMemo(() => (wikiData?.extract ? wikiData.extract.split('\n') : []), [wikiData])
   const isMobile = useIsMobile()
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(vizStorageKey, JSON.stringify({ showFilterBadges, labelMode, maxRenderNodes }))
+    } catch {}
+  }, [labelMode, maxRenderNodes, showFilterBadges, vizStorageKey])
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(vizStorageKey)
+      if (!raw) return
+      const parsed = JSON.parse(raw)
+      if (typeof parsed?.showFilterBadges === 'boolean') setShowFilterBadges(parsed.showFilterBadges)
+      setLabelMode(parsed?.labelMode === 'all' ? 'all' : 'important')
+      const v = Number(parsed?.maxRenderNodes)
+      if (Number.isFinite(v) && v >= 300) setMaxRenderNodes(Math.floor(v))
+    } catch {}
+  }, [vizStorageKey])
   
   // AI Myth Scan
   const [isScanningMyth, setIsScanningMyth] = useState(false)
   const [scanResult, setScanResult] = useState<MythScanResult | null>(null)
+  const [aiHelpOpen, setAiHelpOpen] = useState(false)
+  const [aiHelpLoading, setAiHelpLoading] = useState(false)
+  const [aiHelpError, setAiHelpError] = useState<string | null>(null)
+  const [aiHelpSuggestions, setAiHelpSuggestions] = useState<Array<{ sourceId: string; targetId: string; relation: Link['relation']; reason: string; strength?: string }>>([])
+  const [aiHelpSelected, setAiHelpSelected] = useState<Set<string>>(new Set())
 
   const handleMythScan = async (node: Node) => {
     if (!node.name) return
@@ -269,6 +418,143 @@ export function KnowledgeGraph({ user }: Props) {
     } finally {
       setIsScanningMyth(false)
     }
+  }
+
+  const extractJsonArray = (raw: string): string | null => {
+    const s = raw.trim()
+    const start = s.indexOf('[')
+    const end = s.lastIndexOf(']')
+    if (start === -1 || end === -1 || end <= start) return null
+    return s.slice(start, end + 1)
+  }
+
+  const normalizeRelation = (value: any): Link['relation'] => {
+    const allowed: Array<Link['relation']> = ['associated_with', 'controls', 'appears_in', 'teaches', 'symbol_of']
+    return allowed.includes(value) ? value : 'associated_with'
+  }
+
+  const suggestConnectionsDeepseekFirst = async (node: Node): Promise<Array<{ targetId: string; relation: string; reason: string; strength: string }>> => {
+    const contextNodes = graphData.nodes
+      .filter(n => n.id !== node.id)
+      .map(n => `${n.name} (${n.type}) [id:${n.id}]`)
+      .slice(0, 50)
+      .join(', ')
+
+    const promptLang = /[а-яА-ЯёЁ]/.test(`${node.name} ${(node as any).description || ''}`) ? 'ru' : 'en'
+    const userPrompt = promptLang === 'ru'
+      ? `Проанализируй сущность "${node.name}" (${node.type}).\n\nСуществующие узлы:\n${contextNodes}\n\nПредложи 1–3 новых уместных связи между "${node.name}" и существующими узлами. Возвращай ТОЛЬКО JSON-массив вида:\n[{ "targetId": "id_from_list", "relation": "associated_with", "reason": "краткое объяснение", "strength": "medium" }]\n\nrelation: associated_with|controls|appears_in|teaches|symbol_of\nstrength: weak|medium|strong|personal`
+      : `Analyze the entity "${node.name}" (${node.type}).\n\nExisting nodes:\n${contextNodes}\n\nSuggest 1-3 new relevant connections between "${node.name}" and existing nodes. Return ONLY JSON array:\n[{ "targetId": "id_from_list", "relation": "associated_with", "reason": "short explanation", "strength": "medium" }]\n\nrelation: associated_with|controls|appears_in|teaches|symbol_of\nstrength: weak|medium|strong|personal`
+
+    try {
+      const isLocal = typeof window !== 'undefined' && /^(localhost|127\.0\.0\.1)/.test(window.location.hostname)
+      if (!isLocal) {
+        const ds = await fetch('/api/deepseek', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'deepseek-chat',
+            messages: [{ role: 'user', content: userPrompt }],
+            max_tokens: 800,
+          }),
+        })
+        if (ds.ok) {
+          const dsData = await ds.json().catch(() => null)
+          const dsContent: string = dsData?.choices?.[0]?.message?.content || ''
+          const json = extractJsonArray(dsContent) || dsContent
+          const parsed = JSON.parse(json)
+          if (Array.isArray(parsed)) return parsed
+        }
+      }
+    } catch {}
+
+    const ai = await suggestConnections(node, graphData.nodes, promptLang as 'en' | 'ru').catch(() => [])
+    if (ai && ai.length > 0) return ai as any
+    return suggestConnectionsLocal(node, graphData.nodes, graphData.links, promptLang as 'en' | 'ru') as any
+  }
+
+  const runAiHelp = async () => {
+    if (!graphData.nodes.length) return
+    setAiHelpError(null)
+    setAiHelpLoading(true)
+    try {
+      const degree = new Map<string, number>()
+      graphData.nodes.forEach(n => degree.set(n.id, 0))
+      graphData.links.forEach(l => {
+        degree.set(l.source as string, (degree.get(l.source as string) || 0) + 1)
+        degree.set(l.target as string, (degree.get(l.target as string) || 0) + 1)
+      })
+      const focusNodes = [...graphData.nodes]
+        .sort((a, b) => (degree.get(b.id) || 0) - (degree.get(a.id) || 0))
+        .slice(0, 8)
+
+      const existing = new Set(graphData.links.map(l => {
+        const a = String(l.source)
+        const b = String(l.target)
+        const pair = a < b ? `${a}|${b}` : `${b}|${a}`
+        return `${pair}|${l.relation}`
+      }))
+
+      const collected: Array<{ sourceId: string; targetId: string; relation: Link['relation']; reason: string; strength?: string }> = []
+
+      for (const node of focusNodes) {
+        const suggestions = await suggestConnectionsDeepseekFirst(node)
+        suggestions.forEach(s => {
+          const targetId = s.targetId
+          if (!targetId || targetId === node.id) return
+          if (!graphData.nodes.some(n => n.id === targetId)) return
+          const relation = normalizeRelation((s as any).relation)
+          const a = node.id < targetId ? `${node.id}|${targetId}` : `${targetId}|${node.id}`
+          const key = `${a}|${relation}`
+          if (existing.has(key)) return
+          if (collected.some(x => {
+            const aa = x.sourceId < x.targetId ? `${x.sourceId}|${x.targetId}` : `${x.targetId}|${x.sourceId}`
+            return aa === a && x.relation === relation
+          })) return
+          collected.push({ sourceId: node.id, targetId, relation, reason: s.reason || '', strength: (s as any).strength })
+        })
+      }
+
+      setAiHelpSuggestions(collected)
+      setAiHelpSelected(new Set(collected.map(s => `${s.sourceId}|${s.targetId}|${s.relation}`)))
+      setAiHelpOpen(true)
+      pushWebHistory({
+        kind: 'ai_help',
+        summary: lang === 'ru' ? `ИИ предложил ${collected.length} связей` : `AI suggested ${collected.length} links`,
+      })
+    } catch (e) {
+      setAiHelpError(lang === 'ru' ? 'Не удалось получить предложения ИИ' : 'Failed to get AI suggestions')
+    } finally {
+      setAiHelpLoading(false)
+    }
+  }
+
+  const applyAiHelp = () => {
+    const picked = aiHelpSuggestions.filter(s => aiHelpSelected.has(`${s.sourceId}|${s.targetId}|${s.relation}`))
+    if (!picked.length) {
+      setAiHelpOpen(false)
+      return
+    }
+    setGraphData(prev => {
+      const existing = new Set(prev.links.map(l => `${l.source}|${l.target}|${l.relation}`))
+      const nextLinks = [...prev.links]
+      let added = 0
+      picked.forEach(s => {
+        const direct = `${s.sourceId}|${s.targetId}|${s.relation}`
+        const reverse = `${s.targetId}|${s.sourceId}|${s.relation}`
+        if (existing.has(direct) || existing.has(reverse)) return
+        nextLinks.push({ source: s.sourceId, target: s.targetId, relation: s.relation, strength: (s.strength as any) || 'medium' })
+        existing.add(direct)
+        added++
+      })
+      if (added > 0) {
+        pushWebHistory({
+          kind: 'merge',
+          summary: lang === 'ru' ? `Добавлено связей: +${added}` : `Links added: +${added}`,
+        })
+      }
+      return { ...prev, links: nextLinks }
+    })
+    setAiHelpOpen(false)
   }
 
   const handleMythSave = (approved: Partial<MythScanResult>) => {
@@ -325,11 +611,12 @@ export function KnowledgeGraph({ user }: Props) {
     // Process Epithets
     if (approved.epithets) {
       approved.epithets.forEach(ep => {
-        addNode(ep.name, 'epithet', { // 'epithet' is not in ALL_TYPES, will default to generic or need type update. Let's use 'concept' or 'symbol' and add meta
-          meaning: ep.meaning, 
-          epithetType: ep.type, 
+        addNode(ep.name, 'concept', {
+          meaning: ep.meaning,
+          epithetType: ep.type,
           confidence: ep.confidence,
-          description: `${ep.type}: ${ep.meaning}`
+          description: `${ep.type}: ${ep.meaning}`,
+          tags: ['epithet'],
         })
       })
     }
@@ -342,6 +629,12 @@ export function KnowledgeGraph({ user }: Props) {
       }
       setGraphData(updatedGraph)
       setSuccessMsg(lang === 'ru' ? `Добавлено ${newNodes.length} узлов` : `Added ${newNodes.length} nodes`)
+      pushWebHistory({
+        kind: 'myth_scan',
+        summary: lang === 'ru'
+          ? `AI-скан: узлы +${newNodes.length}, связи +${newLinks.length} (${selectedNode.name})`
+          : `AI scan: nodes +${newNodes.length}, links +${newLinks.length} (${selectedNode.name})`,
+      })
     }
     
     setScanResult(null)
@@ -350,10 +643,15 @@ export function KnowledgeGraph({ user }: Props) {
   const fetchMythData = async () => {
     if (!selectedNode) return
     setLoadingMyth(true)
+    setWikiLoading(true)
+    setWikiError(null)
     setError(null)
     try {
       const data = await MythologyService.getEntityInfo(selectedNode.name)
       setMythData(data)
+      const wiki = await MythologyService.getWikipediaFullText(selectedNode.name)
+      setWikiData(wiki)
+      if (!wiki) setWikiError(lang === 'ru' ? 'Полный текст Wikipedia не найден.' : 'Wikipedia full text not found.')
       if (!data) {
         if (!import.meta.env.VITE_API_NINJAS_KEY) {
            setError(lang === 'ru' ? 'API ключ не настроен. Показаны только локальные данные.' : 'API Key missing. Only local data available.')
@@ -366,6 +664,7 @@ export function KnowledgeGraph({ user }: Props) {
       setError(lang === 'ru' ? 'Ошибка поиска.' : 'Search failed.')
     } finally {
       setLoadingMyth(false)
+      setWikiLoading(false)
     }
   }
 
@@ -463,6 +762,12 @@ export function KnowledgeGraph({ user }: Props) {
       return { ...prev, nodes, links }
     })
     setMythData(null)
+    pushWebHistory({
+      kind: 'merge',
+      summary: lang === 'ru'
+        ? `Объединение мифов: поля ${updatedFields}, узлы +${createdNodes.length}, связи +${createdLinks.length} (${selectedNode.name})`
+        : `Myth merge: fields ${updatedFields}, nodes +${createdNodes.length}, links +${createdLinks.length} (${selectedNode.name})`,
+    })
   }
 
   const stopwords = useMemo(() => new Set([
@@ -586,6 +891,180 @@ export function KnowledgeGraph({ user }: Props) {
     })
   }, [])
 
+  const presetPacks = useMemo(() => {
+    const nodes = presetLibrary?.nodes || []
+    const byPrefix = (prefix: string) => nodes.filter(n => String(n.id).startsWith(prefix)).map(n => n.id)
+
+    const pantheonNodes = nodes
+      .filter(n => String(n.id).startsWith('pantheon_'))
+      .sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)))
+
+    const pantheonPacks = pantheonNodes.map(n => ({
+      id: `pantheon:${n.id}`,
+      title: String(n.name || n.id),
+      roots: [String(n.id)],
+    }))
+
+    return [
+      ...pantheonPacks,
+      { id: 'elements', title: lang === 'ru' ? 'Стихии' : 'Elements', roots: byPrefix('element_') },
+      { id: 'planets', title: lang === 'ru' ? 'Планеты' : 'Planets', roots: byPrefix('planet_') },
+      { id: 'minerals', title: lang === 'ru' ? 'Минералы' : 'Minerals', roots: byPrefix('mineral_') },
+      { id: 'offerings', title: lang === 'ru' ? 'Подношения' : 'Offerings', roots: byPrefix('offering_') },
+    ]
+  }, [lang, presetLibrary])
+
+  const presetRootCandidates = useMemo(() => {
+    const q = presetRootQuery.trim().toLowerCase()
+    const nodes = presetLibrary?.nodes || []
+    const scored = nodes.map(n => {
+      const id = String(n.id)
+      const name = String(n.name || '')
+      const tags = Array.isArray((n as any).tags) ? ((n as any).tags as string[]) : []
+      const aliases = Array.isArray((n as any).aliases) ? ((n as any).aliases as string[]) : []
+      const hay = [id, name, ...tags, ...aliases].join(' ').toLowerCase()
+      const score = q
+        ? (hay.includes(q) ? (name.toLowerCase().startsWith(q) || id.startsWith(q) ? 2 : 1) : 0)
+        : (id.startsWith('pantheon_') || id.startsWith('element_') || id.startsWith('planet_') ? 1 : 0)
+      return { n, score }
+    })
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score || String(a.n.id).localeCompare(String(b.n.id)))
+      .slice(0, 24)
+      .map(x => x.n)
+    return scored
+  }, [presetLibrary?.nodes, presetRootQuery])
+
+  const presetPreview = useMemo<GraphData | null>(() => {
+    if (!presetLibrary) return null
+
+    const packRoots = presetPacks
+      .filter(p => selectedPresetPacks.has(p.id))
+      .flatMap(p => p.roots)
+      .filter(Boolean)
+    const roots = [...new Set([...packRoots, ...selectedPresetRoots])].filter(Boolean)
+
+    if (roots.length === 0) return { nodes: [], links: [] }
+
+    const nodeById = new Map(presetLibrary.nodes.map(n => [n.id, n]))
+    const neighbors = new Map<string, Set<string>>()
+    const addEdge = (a: string, b: string) => {
+      const sa = neighbors.get(a) || new Set<string>()
+      sa.add(b)
+      neighbors.set(a, sa)
+    }
+
+    presetLibrary.links.forEach(l => {
+      const s = String(l.source)
+      const t = String(l.target)
+      if (!nodeById.has(s) || !nodeById.has(t)) return
+      addEdge(s, t)
+      addEdge(t, s)
+    })
+
+    const depth = Math.max(0, Math.min(4, Math.floor(presetDepth)))
+    const keep = new Set<string>()
+    const normalizedRoots = roots.filter(r => nodeById.has(r))
+    const queue: Array<{ id: string; d: number }> = normalizedRoots.map(r => ({ id: r, d: 0 }))
+
+    normalizedRoots.forEach(r => keep.add(r))
+
+    while (queue.length) {
+      const cur = queue.shift()!
+      if (cur.d >= depth) continue
+      const adj = neighbors.get(cur.id)
+      if (!adj) continue
+      for (const nb of adj) {
+        if (keep.has(nb)) continue
+        keep.add(nb)
+        queue.push({ id: nb, d: cur.d + 1 })
+      }
+    }
+
+    const nodes = presetLibrary.nodes.filter(n => keep.has(n.id))
+    const keepSet = new Set(nodes.map(n => n.id))
+    const links = presetLibrary.links
+      .map(l => ({ ...l, source: String(l.source), target: String(l.target) } as any))
+      .filter(l => keepSet.has(String(l.source)) && keepSet.has(String(l.target)))
+
+    return { nodes: nodes as any, links: links as any }
+  }, [presetDepth, presetLibrary, presetPacks, selectedPresetPacks])
+
+  const applyPresetPreview = useCallback(() => {
+    if (!presetPreview) return
+    if (presetPreview.nodes.length === 0) return
+
+    if (presetMode === 'replace') {
+      setGraphData(presetPreview)
+      pushWebHistory({
+        kind: 'preset_import',
+        summary: lang === 'ru'
+          ? `Пресеты: заменено узлов ${presetPreview.nodes.length}, связей ${presetPreview.links.length}`
+          : `Presets: replaced nodes ${presetPreview.nodes.length}, links ${presetPreview.links.length}`,
+      })
+    } else {
+      mergeGraphData(presetPreview)
+      pushWebHistory({
+        kind: 'preset_import',
+        summary: lang === 'ru'
+          ? `Пресеты: добавлено/объединено узлов ${presetPreview.nodes.length}, связей ${presetPreview.links.length}`
+          : `Presets: merged nodes ${presetPreview.nodes.length}, links ${presetPreview.links.length}`,
+      })
+    }
+
+    setSuccessMsg(lang === 'ru'
+      ? `Импорт пресета: узлы ${presetPreview.nodes.length}, связи ${presetPreview.links.length}`
+      : `Preset imported: nodes ${presetPreview.nodes.length}, links ${presetPreview.links.length}`)
+    setPresetModalOpen(false)
+  }, [lang, mergeGraphData, presetMode, presetPreview, pushWebHistory])
+
+  const manualLinkCandidates = useMemo(() => {
+    if (!selectedNode) return []
+    const q = manualLinkTargetQuery.trim().toLowerCase()
+    const nodes = graphData.nodes.filter(n => n.id !== selectedNode.id)
+    const scored = nodes.map(n => {
+      const id = String(n.id)
+      const name = String(n.name || '')
+      const tags = Array.isArray((n as any).tags) ? ((n as any).tags as string[]) : []
+      const aliases = Array.isArray((n as any).aliases) ? ((n as any).aliases as string[]) : []
+      const hay = [id, name, ...tags, ...aliases].join(' ').toLowerCase()
+      const score = q ? (hay.includes(q) ? (name.toLowerCase().startsWith(q) || id.startsWith(q) ? 2 : 1) : 0) : 0
+      return { n, score }
+    })
+      .filter(x => (q ? x.score > 0 : true))
+      .sort((a, b) => b.score - a.score || String(a.n.name).localeCompare(String(b.n.name)))
+      .slice(0, 20)
+      .map(x => x.n)
+    return scored
+  }, [graphData.nodes, manualLinkTargetQuery, selectedNode])
+
+  const applyManualLink = useCallback(() => {
+    if (!selectedNode || !manualLinkTargetId) return
+    const sourceId = selectedNode.id
+    const targetId = manualLinkTargetId
+    if (sourceId === targetId) return
+
+    setGraphData(prev => {
+      const exists = prev.links.some(l =>
+        (String(l.source) === sourceId && String(l.target) === targetId && l.relation === manualLinkRelation) ||
+        (String(l.source) === targetId && String(l.target) === sourceId && l.relation === manualLinkRelation)
+      )
+      if (exists) return prev
+      const nextLinks = [...prev.links, { source: sourceId, target: targetId, relation: manualLinkRelation, strength: manualLinkStrength } as any]
+      return { ...prev, links: nextLinks }
+    })
+
+    const targetName = graphData.nodes.find(n => n.id === manualLinkTargetId)?.name || manualLinkTargetId
+    pushWebHistory({
+      kind: 'merge',
+      summary: lang === 'ru'
+        ? `Связь вручную: ${selectedNode.name} → ${targetName} (${manualLinkRelation})`
+        : `Manual link: ${selectedNode.name} → ${targetName} (${manualLinkRelation})`,
+    })
+    setSuccessMsg(lang === 'ru' ? 'Связь добавлена' : 'Link added')
+    setManualLinkOpen(false)
+  }, [graphData.nodes, lang, manualLinkRelation, manualLinkStrength, manualLinkTargetId, pushWebHistory, selectedNode])
+
   const runExtract = useCallback(async (attempt: WeaveAttempt) => {
     setIsLoading(true)
     setError(null)
@@ -596,6 +1075,12 @@ export function KnowledgeGraph({ user }: Props) {
       const { pointsEarned, progression } = grantProgressionPoints(rawPoints, 'knowledge')
       syncProgressionToDb(user.id, progression)
       setSuccessMsg(t.xpEarned.replace('{xp}', pointsEarned.toString()))
+      pushWebHistory({
+        kind: 'weave',
+        summary: lang === 'ru'
+          ? `Соткано: узлы +${data.nodes.length}, связи +${data.links.length}`
+          : `Weaved: nodes +${data.nodes.length}, links +${data.links.length}`,
+      })
       setInputText('')
       setRitualNameInput('')
       setIsRitualMode(false)
@@ -611,6 +1096,12 @@ export function KnowledgeGraph({ user }: Props) {
           const { pointsEarned, progression } = grantProgressionPoints(rawPoints, 'knowledge')
           syncProgressionToDb(user.id, progression)
           setSuccessMsg(t.xpEarned.replace('{xp}', pointsEarned.toString()))
+          pushWebHistory({
+            kind: 'weave',
+            summary: lang === 'ru'
+              ? `Соткано (локально): узлы +${data.nodes.length}, связи +${data.links.length}`
+              : `Weaved (local): nodes +${data.nodes.length}, links +${data.links.length}`,
+          })
           setError(null)
         } catch {
           setError(mapAiErrorMessage(reason, lang as 'en' | 'ru', 'knowledge', t.error))
@@ -621,7 +1112,7 @@ export function KnowledgeGraph({ user }: Props) {
     } finally {
       setIsLoading(false)
     }
-  }, [graphData.nodes, lang, mergeGraphData, t.error, t.xpEarned, user.id])
+  }, [graphData.nodes, lang, mergeGraphData, pushWebHistory, t.error, t.xpEarned, user.id])
 
   const getRitualPreviewTags = useCallback((text: string) => {
     const normalizedInput = text.toLowerCase()
@@ -884,11 +1375,56 @@ export function KnowledgeGraph({ user }: Props) {
     setter(next)
   }
 
+  const pantheonOptions = useMemo(() => {
+    return [...new Set(graphData.nodes.map(n => n.pantheon).filter(Boolean) as string[])].sort((a, b) => a.localeCompare(b))
+  }, [graphData.nodes])
+
+  const planetOptions = useMemo(() => {
+    return [...new Set(graphData.nodes.map(n => (n as any).planet).filter(Boolean) as string[])].sort((a, b) => a.localeCompare(b))
+  }, [graphData.nodes])
+
+  const elementOptions = useMemo(() => {
+    return [...new Set(graphData.nodes.map(n => (n as any).element).filter(Boolean) as string[])].sort((a, b) => a.localeCompare(b))
+  }, [graphData.nodes])
+
+  const offeringOptions = useMemo(() => {
+    const out: string[] = []
+    graphData.nodes.forEach(n => {
+      const arr = (n as any).offerings
+      if (Array.isArray(arr)) arr.forEach((x: any) => { if (x) out.push(String(x)) })
+    })
+    return [...new Set(out)].sort((a, b) => a.localeCompare(b))
+  }, [graphData.nodes])
+
+  const toggleExtendedValue = useCallback((
+    current: Set<string>,
+    setter: (s: Set<string>) => void,
+    value: string,
+    options: string[]
+  ) => {
+    const next = new Set(current)
+    if (value === '*') {
+      if (next.has('*')) setter(new Set())
+      else setter(new Set(['*']))
+      return
+    }
+
+    if (next.has('*')) {
+      setter(new Set([value]))
+      return
+    }
+
+    if (next.has(value)) next.delete(value)
+    else next.add(value)
+
+    setter(next)
+  }, [])
+
   const handleSuggestConnections = async () => {
     if (!selectedNode) return
     setIsLoading(true)
     try {
-      const suggestions = await suggestConnections(selectedNode, graphData.nodes, lang as 'en'|'ru')
+      const suggestions = suggestConnectionsLocal(selectedNode, graphData.nodes, graphData.links, lang as 'en'|'ru')
       if (suggestions.length > 0) {
         setGraphData(prev => {
           const newLinks = [...prev.links]
@@ -908,15 +1444,15 @@ export function KnowledgeGraph({ user }: Props) {
               added++
             }
           })
-          setSuccessMsg(`Added ${added} suggested connections`)
+          setSuccessMsg(lang === 'ru' ? `Добавлено связей: ${added}` : `Added links: ${added}`)
           return { ...prev, links: newLinks }
         })
       } else {
-        setSuccessMsg("No new connections found")
+        setSuccessMsg(lang === 'ru' ? 'Новых связей не найдено' : 'No new connections found')
       }
     } catch (e) {
       console.error(e)
-      setError("Failed to suggest connections")
+      setError(lang === 'ru' ? 'Не удалось предложить связи' : 'Failed to suggest connections')
     } finally {
       setIsLoading(false)
     }
@@ -939,13 +1475,24 @@ export function KnowledgeGraph({ user }: Props) {
   const handleNodeClick = useCallback((node: Node) => {
     setSelectedNode(node)
     setSelectedLink(null)
-    setMythData(null) // Reset on new selection
+    setMythData(null)
+    setWikiData(null)
+    setWikiError(null)
+    setWikiOpen(false)
+    setLinkScanOpen(false)
+    setLinkScanReport(null)
+    setLinkScanHighlightNodes(new Set())
+    setLinkScanHighlightLinks(new Set())
     setShowSigilGenerator(false) // Close sigil generator if open
   }, [])
 
   const handleLinkClick = useCallback((link: Link) => {
     setSelectedLink(link)
     setSelectedNode(null)
+    setLinkScanOpen(false)
+    setLinkScanReport(null)
+    setLinkScanHighlightNodes(new Set())
+    setLinkScanHighlightLinks(new Set())
   }, [])
 
   const activeVisibleTypes = useMemo(() => {
@@ -1018,7 +1565,104 @@ export function KnowledgeGraph({ user }: Props) {
     })
     setEditing(false)
     setSelectedNode(prev => prev ? { ...prev, name: draftName, type: draftType as any, description: draftDesc || undefined, tags: draftTags.split(',').map(s=>s.trim()).filter(Boolean), aliases: draftAliases.split(',').map(s=>s.trim()).filter(Boolean), sigil_id: draftSigilId || undefined, image_url: draftImageUrl || undefined } as any : prev)
-  }, [selectedNode, draftName, draftType, draftDesc, draftTags, draftAliases, draftSigilId, draftImageUrl])
+    pushWebHistory({
+      kind: 'edit',
+      summary: lang === 'ru' ? `Изменён узел: ${draftName}` : `Node edited: ${draftName}`,
+    })
+  }, [selectedNode, draftName, draftType, draftDesc, draftTags, draftAliases, draftSigilId, draftImageUrl, lang, pushWebHistory])
+
+  const deleteSelectedNode = useCallback(() => {
+    if (!selectedNode) return
+    const ok = window.confirm(lang === 'ru' ? 'Удалить узел и все связанные связи?' : 'Delete this node and all its links?')
+    if (!ok) return
+    const id = selectedNode.id
+    setGraphData(prev => ({
+      nodes: prev.nodes.filter(n => n.id !== id),
+      links: prev.links.filter(l => l.source !== id && l.target !== id),
+    }))
+    setSelectedNode(null)
+    setSelectedLink(null)
+    setEditing(false)
+    pushWebHistory({
+      kind: 'delete',
+      summary: lang === 'ru' ? `Удалён узел: ${selectedNode.name}` : `Node deleted: ${selectedNode.name}`,
+    })
+  }, [lang, pushWebHistory, selectedNode])
+
+  const applyWikiToSelectedNode = useCallback(() => {
+    if (!selectedNode || !wikiData) return
+    setGraphData(prev => ({
+      ...prev,
+      nodes: prev.nodes.map(n => n.id === selectedNode.id ? { ...n, description: wikiData.extract } as any : n),
+    }))
+    setSelectedNode(prev => (prev && prev.id === selectedNode.id ? { ...prev, description: wikiData.extract } as any : prev))
+    pushWebHistory({
+      kind: 'edit',
+      summary: lang === 'ru' ? `Обновлено описание из Wikipedia: ${selectedNode.name}` : `Description updated from Wikipedia: ${selectedNode.name}`,
+    })
+  }, [lang, pushWebHistory, selectedNode, wikiData])
+
+  const runLinkScan = useCallback(() => {
+    if (!selectedNode) return
+    const id = selectedNode.id
+    const nodeById = new Map(graphData.nodes.map(n => [n.id, n]))
+    const related = graphData.links
+      .filter(l => String(l.source) === id || String(l.target) === id)
+      .map(l => ({ ...l, source: String(l.source), target: String(l.target) }))
+
+    const outgoing = related.filter(l => l.source === id)
+    const incoming = related.filter(l => l.target === id)
+
+    const relationCount = new Map<Link['relation'], number>()
+    const strengthCount = new Map<string, number>()
+    const toRank = (s?: string) => {
+      if (s === 'personal') return 4
+      if (s === 'strong') return 3
+      if (s === 'medium') return 2
+      if (s === 'weak') return 1
+      return 2
+    }
+
+    const strongest: Array<{ otherId: string; otherName: string; direction: 'out' | 'in'; relation: Link['relation']; strength?: string }> = []
+    const weakest: Array<{ otherId: string; otherName: string; direction: 'out' | 'in'; relation: Link['relation']; strength?: string }> = []
+
+    related.forEach(l => {
+      const relation = l.relation as Link['relation']
+      relationCount.set(relation, (relationCount.get(relation) || 0) + 1)
+      const strength = (l as any).strength || 'medium'
+      strengthCount.set(strength, (strengthCount.get(strength) || 0) + 1)
+      const otherId = l.source === id ? l.target : l.source
+      const otherName = nodeById.get(otherId)?.name || otherId
+      const direction: 'out' | 'in' = l.source === id ? 'out' : 'in'
+      const record = { otherId, otherName, direction, relation, strength }
+      if (toRank(strength) >= 3) strongest.push(record)
+      if (toRank(strength) <= 1) weakest.push(record)
+    })
+
+    strongest.sort((a, b) => toRank(b.strength) - toRank(a.strength))
+    weakest.sort((a, b) => toRank(a.strength) - toRank(b.strength))
+
+    const highlightNodes = new Set<string>([id])
+    const highlightLinks = new Set<string>()
+    related.forEach(l => {
+      highlightNodes.add(l.source)
+      highlightNodes.add(l.target)
+      highlightLinks.add(`${l.source}-${l.target}-${l.relation}`)
+    })
+
+    setLinkScanReport({
+      nodeId: id,
+      outgoing: outgoing.length,
+      incoming: incoming.length,
+      byRelation: [...relationCount.entries()].map(([relation, count]) => ({ relation, count })).sort((a, b) => b.count - a.count),
+      byStrength: [...strengthCount.entries()].map(([strength, count]) => ({ strength, count })).sort((a, b) => b.count - a.count),
+      strongest: strongest.slice(0, 8),
+      weakest: weakest.slice(0, 8),
+    })
+    setLinkScanHighlightNodes(highlightNodes)
+    setLinkScanHighlightLinks(highlightLinks)
+    setLinkScanOpen(true)
+  }, [graphData.links, graphData.nodes, selectedNode])
 
   const ritualDetails = useMemo(() => {
     if (!selectedNode || selectedNode.type !== 'ritual') {
@@ -1043,6 +1687,18 @@ export function KnowledgeGraph({ user }: Props) {
     return { relatedNodes, relatedLinks }
   }, [graphData.links, graphData.nodes, selectedNode])
 
+  const wikiVirtual = useMemo(() => {
+    const lineHeight = 18
+    const viewportHeight = 520
+    const overscan = 24
+    const startIndex = Math.max(0, Math.floor(wikiScrollTop / lineHeight) - overscan)
+    const endIndex = Math.min(wikiLines.length, startIndex + Math.ceil(viewportHeight / lineHeight) + overscan * 2)
+    const topPad = startIndex * lineHeight
+    const bottomPad = Math.max(0, (wikiLines.length - endIndex) * lineHeight)
+    const slice = wikiLines.slice(startIndex, endIndex)
+    return { lineHeight, viewportHeight, startIndex, endIndex, topPad, bottomPad, slice, total: wikiLines.length }
+  }, [wikiLines, wikiScrollTop])
+
   return (
     <>
       {/* Myth Review Modal */}
@@ -1053,6 +1709,673 @@ export function KnowledgeGraph({ user }: Props) {
             onClose={() => setScanResult(null)} 
             onSave={handleMythSave} 
           />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {aiHelpOpen && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.98, y: 10 }}
+              className="w-full max-w-3xl bg-[hsl(var(--sidebar))] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-bold text-foreground">{lang === 'ru' ? 'Помощь ИИ' : 'AI Help'}</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {lang === 'ru' ? 'Выберите связи, которые добавить в паутину.' : 'Select links to add to the web.'}
+                  </div>
+                </div>
+                <button onClick={() => setAiHelpOpen(false)} className="p-2 hover:bg-white/10 rounded-full transition-colors">
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                {aiHelpSuggestions.map((s) => {
+                  const key = `${s.sourceId}|${s.targetId}|${s.relation}`
+                  const src = graphData.nodes.find(n => n.id === s.sourceId)?.name || s.sourceId
+                  const tgt = graphData.nodes.find(n => n.id === s.targetId)?.name || s.targetId
+                  return (
+                    <label key={key} className="flex items-start gap-3 p-3 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 transition-colors cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={aiHelpSelected.has(key)}
+                        onChange={(e) => {
+                          setAiHelpSelected(prev => {
+                            const next = new Set(prev)
+                            if (e.target.checked) next.add(key)
+                            else next.delete(key)
+                            return next
+                          })
+                        }}
+                        className="mt-1 accent-blue-500"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-sm text-foreground truncate">{src} → {tgt}</div>
+                          <div className="text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full border border-blue-500/25 bg-blue-500/10 text-blue-300 shrink-0">
+                            {getRelationLabel(s.relation, lang as 'en' | 'ru')}
+                          </div>
+                        </div>
+                        {s.reason ? (
+                          <div className="text-[11px] text-muted-foreground mt-1 leading-snug">
+                            {s.reason}
+                          </div>
+                        ) : null}
+                      </div>
+                    </label>
+                  )
+                })}
+                {aiHelpSuggestions.length === 0 && (
+                  <div className="text-center py-10 text-muted-foreground text-sm italic">
+                    {lang === 'ru' ? 'Нет предложений.' : 'No suggestions.'}
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 border-t border-white/10 flex justify-end gap-2">
+                <button
+                  onClick={() => setAiHelpOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-sm text-muted-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                </button>
+                <button
+                  onClick={applyAiHelp}
+                  className="px-4 py-2 rounded-xl bg-blue-500/20 border border-blue-500/30 text-sm font-bold text-blue-200 hover:bg-blue-500/30 transition-colors"
+                >
+                  {lang === 'ru' ? 'Добавить выбранное' : 'Apply selected'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {wikiOpen && wikiData && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.98, y: 10 }}
+              className="w-full max-w-4xl bg-[hsl(var(--sidebar))] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-4 border-b border-white/10 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-foreground truncate">
+                    {lang === 'ru' ? 'Wikipedia: ' : 'Wikipedia: '}{wikiData.title}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {lang === 'ru'
+                      ? 'Текст добавляется в описание сущности (Details). В граф он не попадёт, пока вы не добавите связи.'
+                      : 'This text is for entity details (Description). It won’t change the graph unless you add links.'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={wikiData.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-[11px] font-bold tracking-wider text-foreground/80 hover:bg-white/10 transition-colors"
+                  >
+                    {lang === 'ru' ? 'Открыть' : 'Open'}
+                  </a>
+                  <button onClick={() => setWikiOpen(false)} className="p-2 hover:bg-white/10 rounded-full transition-colors">
+                    <X className="w-4 h-4 text-muted-foreground" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3 border-b border-white/10 flex items-center justify-between gap-2">
+                <div className="text-[11px] text-muted-foreground">
+                  {lang === 'ru' ? `Строки: ${wikiVirtual.total}` : `Lines: ${wikiVirtual.total}`}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => wikiScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+                    className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                  >
+                    {lang === 'ru' ? 'Вверх' : 'Top'}
+                  </button>
+                  <button
+                    onClick={() => {
+                      const el = wikiScrollRef.current
+                      if (!el) return
+                      el.scrollTo({ top: Math.max(0, el.scrollTop - wikiVirtual.viewportHeight), behavior: 'smooth' })
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                  >
+                    {lang === 'ru' ? 'Стр.↑' : 'Pg↑'}
+                  </button>
+                  <button
+                    onClick={() => {
+                      const el = wikiScrollRef.current
+                      if (!el) return
+                      el.scrollTo({ top: el.scrollTop + wikiVirtual.viewportHeight, behavior: 'smooth' })
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                  >
+                    {lang === 'ru' ? 'Стр.↓' : 'Pg↓'}
+                  </button>
+                  <button
+                    onClick={() => wikiScrollRef.current?.scrollTo({ top: wikiVirtual.total * wikiVirtual.lineHeight, behavior: 'smooth' })}
+                    className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[10px] font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                  >
+                    {lang === 'ru' ? 'Вниз' : 'Bottom'}
+                  </button>
+                </div>
+              </div>
+
+              <div
+                ref={wikiScrollRef}
+                onScroll={(e) => setWikiScrollTop((e.target as HTMLDivElement).scrollTop)}
+                className="flex-1 overflow-y-auto px-4 py-3"
+                style={{ scrollbarWidth: 'thin' }}
+              >
+                <div style={{ height: wikiVirtual.topPad }} />
+                <div className="space-y-0.5">
+                  {wikiVirtual.slice.map((line, idx) => (
+                    <div key={wikiVirtual.startIndex + idx} className="text-[12px] leading-[18px] text-foreground/85 whitespace-pre-wrap break-words">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+                <div style={{ height: wikiVirtual.bottomPad }} />
+              </div>
+
+              <div className="p-4 border-t border-white/10 flex justify-end gap-2">
+                <button
+                  onClick={() => setWikiOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-sm text-muted-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Закрыть' : 'Close'}
+                </button>
+                <button
+                  onClick={() => {
+                    applyWikiToSelectedNode()
+                    setWikiOpen(false)
+                  }}
+                  className="px-4 py-2 rounded-xl bg-indigo-500/20 border border-indigo-500/30 text-sm font-bold text-indigo-200 hover:bg-indigo-500/30 transition-colors"
+                >
+                  {lang === 'ru' ? 'Вставить в описание' : 'Apply to description'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {linkScanOpen && linkScanReport && selectedNode && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.98, y: 10 }}
+              className="w-full max-w-3xl bg-[hsl(var(--sidebar))] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-bold text-foreground">{lang === 'ru' ? 'Скан связей' : 'Link scan'}</div>
+                  <div className="text-[11px] text-muted-foreground">{selectedNode.name}</div>
+                </div>
+                <button
+                  onClick={() => {
+                    setLinkScanOpen(false)
+                    setLinkScanHighlightNodes(new Set())
+                    setLinkScanHighlightLinks(new Set())
+                  }}
+                  className="p-2 hover:bg-white/10 rounded-full transition-colors"
+                >
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-4" style={{ scrollbarWidth: 'thin' }}>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">{lang === 'ru' ? 'Исходящие' : 'Outgoing'}</div>
+                    <div className="text-xl font-light text-foreground">{linkScanReport.outgoing}</div>
+                  </div>
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">{lang === 'ru' ? 'Входящие' : 'Incoming'}</div>
+                    <div className="text-xl font-light text-foreground">{linkScanReport.incoming}</div>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                  <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-2">{lang === 'ru' ? 'По типу связи' : 'By relation'}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {linkScanReport.byRelation.map(r => (
+                      <div key={r.relation} className="px-2 py-1 rounded-lg border border-white/10 bg-black/20 text-[11px] text-foreground/80">
+                        {getRelationLabel(r.relation, lang as 'en' | 'ru')} · {r.count}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                  <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-2">{lang === 'ru' ? 'По силе' : 'By strength'}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {linkScanReport.byStrength.map(s => (
+                      <div key={s.strength} className="px-2 py-1 rounded-lg border border-white/10 bg-black/20 text-[11px] text-foreground/80">
+                        {s.strength} · {s.count}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {linkScanReport.strongest.length > 0 && (
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-2">{lang === 'ru' ? 'Сильные связи' : 'Strong links'}</div>
+                    <div className="space-y-2">
+                      {linkScanReport.strongest.map((x, idx) => (
+                        <div key={idx} className="flex items-center justify-between gap-2 text-[12px]">
+                          <div className="text-foreground/85 truncate">{x.direction === 'out' ? '→' : '←'} {x.otherName}</div>
+                          <div className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 text-emerald-300 shrink-0">
+                            {getRelationLabel(x.relation, lang as 'en' | 'ru')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {linkScanReport.weakest.length > 0 && (
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-2">{lang === 'ru' ? 'Слабые связи' : 'Weak links'}</div>
+                    <div className="space-y-2">
+                      {linkScanReport.weakest.map((x, idx) => (
+                        <div key={idx} className="flex items-center justify-between gap-2 text-[12px]">
+                          <div className="text-foreground/85 truncate">{x.direction === 'out' ? '→' : '←'} {x.otherName}</div>
+                          <div className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full border border-amber-500/25 bg-amber-500/10 text-amber-300 shrink-0">
+                            {getRelationLabel(x.relation, lang as 'en' | 'ru')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 border-t border-white/10 flex justify-end gap-2">
+                <button
+                  onClick={() => {
+                    setLinkScanOpen(false)
+                    setLinkScanHighlightNodes(new Set())
+                    setLinkScanHighlightLinks(new Set())
+                  }}
+                  className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-sm text-muted-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Закрыть' : 'Close'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {manualLinkOpen && selectedNode && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.98, y: 10 }}
+              className="w-full max-w-3xl bg-[hsl(var(--sidebar))] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-bold text-foreground">{lang === 'ru' ? 'Создать связь' : 'Create link'}</div>
+                  <div className="text-[11px] text-muted-foreground">{selectedNode.name}</div>
+                </div>
+                <button onClick={() => setManualLinkOpen(false)} className="p-2 hover:bg-white/10 rounded-full transition-colors">
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3" style={{ scrollbarWidth: 'thin' }}>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-1">{lang === 'ru' ? 'Тип связи' : 'Relation'}</div>
+                    <select
+                      value={manualLinkRelation}
+                      onChange={(e) => setManualLinkRelation(normalizeRelation(e.target.value))}
+                      className="w-full bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-sm text-foreground"
+                    >
+                      <option value="associated_with">associated_with</option>
+                      <option value="controls">controls</option>
+                      <option value="appears_in">appears_in</option>
+                      <option value="teaches">teaches</option>
+                      <option value="symbol_of">symbol_of</option>
+                    </select>
+                  </div>
+                  <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-1">{lang === 'ru' ? 'Сила' : 'Strength'}</div>
+                    <select
+                      value={manualLinkStrength}
+                      onChange={(e) => setManualLinkStrength((e.target.value as any) || 'medium')}
+                      className="w-full bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-sm text-foreground"
+                    >
+                      <option value="weak">weak</option>
+                      <option value="medium">medium</option>
+                      <option value="strong">strong</option>
+                      <option value="personal">personal</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5 space-y-2">
+                  <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">{lang === 'ru' ? 'Цель' : 'Target'}</div>
+                  <input
+                    value={manualLinkTargetQuery}
+                    onChange={(e) => setManualLinkTargetQuery(e.target.value)}
+                    placeholder={lang === 'ru' ? 'Поиск узла…' : 'Search node…'}
+                    className="w-full bg-white/5 border border-white/10 rounded-xl py-2 px-3 text-sm focus:outline-none focus:border-primary/50 transition-colors text-foreground placeholder:text-muted-foreground"
+                  />
+                  {manualLinkTargetId && (
+                    <div className="text-[11px] text-muted-foreground">
+                      {lang === 'ru' ? 'Выбрано: ' : 'Selected: '}
+                      <span className="text-foreground">
+                        {graphData.nodes.find(n => n.id === manualLinkTargetId)?.name || manualLinkTargetId}
+                      </span>
+                    </div>
+                  )}
+                  <div className="space-y-1">
+                    {manualLinkCandidates.map(n => {
+                      const checked = manualLinkTargetId === n.id
+                      return (
+                        <button
+                          key={n.id}
+                          onClick={() => setManualLinkTargetId(n.id)}
+                          className={`w-full text-left px-3 py-2 rounded-xl border transition-colors ${
+                            checked
+                              ? 'border-primary/30 bg-primary/10 text-foreground'
+                              : 'border-white/10 bg-black/20 text-foreground/80 hover:bg-white/10'
+                          }`}
+                          title={n.id}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm truncate">{n.name}</div>
+                              <div className="text-[11px] text-muted-foreground truncate">{n.id}</div>
+                            </div>
+                            <div className={`w-4 h-4 rounded border ${checked ? 'bg-primary border-primary' : 'bg-transparent border-white/20'}`} />
+                          </div>
+                        </button>
+                      )
+                    })}
+                    {manualLinkCandidates.length === 0 && (
+                      <div className="text-[11px] text-muted-foreground/70 italic">
+                        {lang === 'ru' ? 'Ничего не найдено.' : 'No matches.'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 border-t border-white/10 flex justify-end gap-2">
+                <button
+                  onClick={() => setManualLinkOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-sm text-muted-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                </button>
+                <button
+                  onClick={applyManualLink}
+                  disabled={!manualLinkTargetId}
+                  className="px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-sm font-bold text-emerald-200 hover:bg-emerald-500/25 transition-colors disabled:opacity-40"
+                >
+                  {lang === 'ru' ? 'Добавить связь' : 'Add link'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {presetModalOpen && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.98, y: 10 }}
+              className="w-full max-w-3xl bg-[hsl(var(--sidebar))] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+            >
+              <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-bold text-foreground">{lang === 'ru' ? 'Библиотека пресетов' : 'Preset library'}</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {lang === 'ru'
+                      ? 'Выберите набор и автозаполните паутину. Можно добавлять или заменить текущую паутину.'
+                      : 'Pick a pack and auto-fill your web. You can merge or replace.'}
+                  </div>
+                </div>
+                <button onClick={() => setPresetModalOpen(false)} className="p-2 hover:bg-white/10 rounded-full transition-colors">
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-4" style={{ scrollbarWidth: 'thin' }}>
+                {presetLibraryError && (
+                  <div className="p-3 rounded-xl border border-red-500/25 bg-red-500/10 text-red-200 text-sm">
+                    {presetLibraryError}
+                  </div>
+                )}
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5">
+                  <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground mb-2">
+                    {lang === 'ru' ? 'Наборы' : 'Packs'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {presetPacks.map(p => {
+                      const disabled = !presetLibrary || p.roots.length === 0
+                      const checked = selectedPresetPacks.has(p.id)
+                      return (
+                        <button
+                          key={p.id}
+                          disabled={disabled}
+                          onClick={() => {
+                            setSelectedPresetPacks(prev => {
+                              const next = new Set(prev)
+                              if (next.has(p.id)) next.delete(p.id)
+                              else next.add(p.id)
+                              return next
+                            })
+                          }}
+                          className={`p-3 rounded-xl border text-left transition-colors ${
+                            disabled
+                              ? 'border-white/10 bg-white/5 text-muted-foreground/40 opacity-60 cursor-not-allowed'
+                              : checked
+                                ? 'border-primary/30 bg-primary/10 text-foreground hover:bg-primary/15'
+                                : 'border-white/10 bg-black/20 text-foreground/80 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-sm font-medium truncate">{p.title}</div>
+                            <div className={`w-4 h-4 rounded border ${checked ? 'bg-primary border-primary' : 'bg-transparent border-white/20'}`} />
+                          </div>
+                          <div className="text-[11px] text-muted-foreground mt-1">
+                            {lang === 'ru'
+                              ? `Корней: ${p.roots.length}`
+                              : `Roots: ${p.roots.length}`}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">
+                      {lang === 'ru' ? 'Корни (точечно)' : 'Roots (manual)'}
+                    </div>
+                    <button
+                      onClick={() => setSelectedPresetRoots(new Set())}
+                      className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-[9px] uppercase tracking-wider font-bold text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                    >
+                      {lang === 'ru' ? 'Очистить' : 'Clear'}
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {lang === 'ru'
+                      ? 'Наборы добавляют корни автоматически. Здесь можно выбрать конкретный узел (например Zeus) и импортировать только его подграф.'
+                      : 'Packs add roots automatically. Here you can pick a specific node and import only its subgraph.'}
+                  </div>
+
+                  <input
+                    value={presetRootQuery}
+                    onChange={(e) => setPresetRootQuery(e.target.value)}
+                    placeholder={lang === 'ru' ? 'Поиск по id/имени/тегам…' : 'Search by id/name/tags…'}
+                    className="w-full bg-white/5 border border-white/10 rounded-xl py-2 px-3 text-sm focus:outline-none focus:border-primary/50 transition-colors text-foreground placeholder:text-muted-foreground"
+                  />
+
+                  {selectedPresetRoots.size > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {[...selectedPresetRoots].slice(0, 24).map(id => {
+                        const n = presetLibrary?.nodes.find(x => x.id === id)
+                        return (
+                          <button
+                            key={id}
+                            onClick={() => {
+                              setSelectedPresetRoots(prev => {
+                                const next = new Set(prev)
+                                next.delete(id)
+                                return next
+                              })
+                            }}
+                            className="px-2 py-1 rounded-lg border border-primary/25 bg-primary/10 text-[11px] text-primary hover:bg-primary/15 transition-colors"
+                            title={id}
+                          >
+                            {n?.name || id}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    {presetRootCandidates.length === 0 ? (
+                      <div className="text-[11px] text-muted-foreground/70 italic">
+                        {lang === 'ru' ? 'Ничего не найдено.' : 'No matches.'}
+                      </div>
+                    ) : (
+                      presetRootCandidates.map(n => {
+                        const checked = selectedPresetRoots.has(n.id)
+                        return (
+                          <button
+                            key={n.id}
+                            onClick={() => {
+                              setSelectedPresetRoots(prev => {
+                                const next = new Set(prev)
+                                if (next.has(n.id)) next.delete(n.id)
+                                else next.add(n.id)
+                                return next
+                              })
+                            }}
+                            className={`w-full text-left px-3 py-2 rounded-xl border transition-colors ${
+                              checked
+                                ? 'border-primary/30 bg-primary/10 text-foreground'
+                                : 'border-white/10 bg-black/20 text-foreground/80 hover:bg-white/10'
+                            }`}
+                            title={n.id}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-sm truncate">{n.name}</div>
+                                <div className="text-[11px] text-muted-foreground truncate">{n.id}</div>
+                              </div>
+                              <div className={`w-4 h-4 rounded border ${checked ? 'bg-primary border-primary' : 'bg-transparent border-white/20'}`} />
+                            </div>
+                          </button>
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border border-white/10 bg-white/5 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">
+                      {lang === 'ru' ? 'Режим импорта' : 'Import mode'}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => setPresetMode('merge')}
+                        className={`px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-wider border transition-colors ${
+                          presetMode === 'merge' ? 'bg-blue-500/20 border-blue-500/30 text-blue-200' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'
+                        }`}
+                      >
+                        {lang === 'ru' ? 'Добавить' : 'Merge'}
+                      </button>
+                      <button
+                        onClick={() => setPresetMode('replace')}
+                        className={`px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-wider border transition-colors ${
+                          presetMode === 'replace' ? 'bg-amber-500/15 border-amber-500/25 text-amber-200' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'
+                        }`}
+                      >
+                        {lang === 'ru' ? 'Заменить' : 'Replace'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex justify-between text-[9px] text-muted-foreground uppercase tracking-widest font-bold">
+                      <span>{lang === 'ru' ? 'Глубина связей' : 'Link depth'}</span>
+                      <span className="text-primary">{presetDepth}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="3"
+                      step="1"
+                      value={presetDepth}
+                      onChange={(e) => setPresetDepth(parseInt(e.target.value, 10))}
+                      className="w-full accent-primary h-1 bg-white/10 rounded-lg appearance-none cursor-pointer"
+                    />
+                    <div className="text-[9px] text-muted-foreground/70">
+                      {lang === 'ru'
+                        ? '0 = только выбранные корни; 1–3 = добавить связанные узлы из набора.'
+                        : '0 = only roots; 1–3 = include linked nodes from the pack.'}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="p-3 rounded-xl border border-white/10 bg-black/20">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">{lang === 'ru' ? 'Предпросмотр: узлы' : 'Preview: nodes'}</div>
+                      <div className="text-xl font-light text-foreground">{presetPreview?.nodes.length ?? 0}</div>
+                    </div>
+                    <div className="p-3 rounded-xl border border-white/10 bg-black/20">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">{lang === 'ru' ? 'Предпросмотр: связи' : 'Preview: links'}</div>
+                      <div className="text-xl font-light text-foreground">{presetPreview?.links.length ?? 0}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 border-t border-white/10 flex justify-end gap-2">
+                <button
+                  onClick={() => setPresetModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-sm text-muted-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Отмена' : 'Cancel'}
+                </button>
+                <button
+                  onClick={applyPresetPreview}
+                  disabled={!presetPreview || presetPreview.nodes.length === 0}
+                  className="px-4 py-2 rounded-xl bg-primary/20 border border-primary/30 text-sm font-bold text-primary hover:bg-primary/30 transition-colors disabled:opacity-40"
+                >
+                  {lang === 'ru' ? 'Импортировать' : 'Import'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
 
@@ -1140,10 +2463,10 @@ export function KnowledgeGraph({ user }: Props) {
                   <button
                     onClick={() => { 
                       setVisibleTypes(new Set(ALL_TYPES)); 
-                      setActivePantheons(new Set()); 
-                      setActivePlanets(new Set()); 
-                      setActiveElements(new Set()); 
-                      setActiveOfferings(new Set());
+                      setActivePantheons(new Set(['*'])); 
+                      setActivePlanets(new Set(['*'])); 
+                      setActiveElements(new Set(['*'])); 
+                      setActiveOfferings(new Set(['*']));
                       setShowRitualsOnly(false) 
                     }}
                     className="px-1 py-[2px] rounded-md text-[8px] leading-none uppercase tracking-wider font-bold transition-colors bg-white/10 text-muted-foreground hover:text-foreground border border-white/15 whitespace-nowrap"
@@ -1187,27 +2510,108 @@ export function KnowledgeGraph({ user }: Props) {
                 ))}
               </div>
 
-              {/* Extended Filters (Inline) */}
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-white/5">
-                {[
-                  { title: lang === 'ru' ? t.pantheons : 'Pantheons', set: activePantheons, setter: setActivePantheons, color: 'text-rose-400 border-rose-500/30' },
-                  { title: lang === 'ru' ? t.planetary : 'Planetary', set: activePlanets, setter: setActivePlanets, color: 'text-purple-400 border-purple-500/30' },
-                  { title: lang === 'ru' ? t.elements : 'Elements', set: activeElements, setter: setActiveElements, color: 'text-orange-400 border-orange-500/30' },
-                  { title: lang === 'ru' ? t.offerings : 'Offerings', set: activeOfferings, setter: setActiveOfferings, color: 'text-emerald-400 border-emerald-500/30' }
-                ].map(group => (
-                  <button 
-                    key={group.title}
-                    onClick={() => {
-                      const isActive = group.set.size > 0
-                      if (isActive) group.setter(new Set())
-                      else group.setter(new Set(['ALL']))
-                    }}
-                    className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all flex items-center gap-1.5 ${group.set.size > 0 ? `bg-white/10 ${group.color}` : 'bg-white/5 border-white/5 text-muted-foreground/40'}`}
-                  >
-                    <span>{group.title}</span>
-                    <span className={`w-1.5 h-1.5 rounded-full ${group.set.size > 0 ? 'bg-current' : 'bg-white/20'}`} />
-                  </button>
-                ))}
+              <div className="pt-2 border-t border-white/5 space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { title: lang === 'ru' ? t.pantheons : 'Pantheons', set: activePantheons, setter: setActivePantheons, color: 'text-rose-400 border-rose-500/30', options: pantheonOptions },
+                    { title: lang === 'ru' ? t.planetary : 'Planetary', set: activePlanets, setter: setActivePlanets, color: 'text-purple-400 border-purple-500/30', options: planetOptions },
+                    { title: lang === 'ru' ? t.elements : 'Elements', set: activeElements, setter: setActiveElements, color: 'text-orange-400 border-orange-500/30', options: elementOptions },
+                    { title: lang === 'ru' ? t.offerings : 'Offerings', set: activeOfferings, setter: setActiveOfferings, color: 'text-emerald-400 border-emerald-500/30', options: offeringOptions }
+                  ].map(group => (
+                    <button 
+                      key={group.title}
+                      onClick={() => {
+                        const isActive = group.set.size > 0
+                        if (isActive) group.setter(new Set())
+                        else group.setter(new Set(['*']))
+                      }}
+                      className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all flex items-center gap-1.5 ${group.set.size > 0 ? `bg-white/10 ${group.color}` : 'bg-white/5 border-white/5 text-muted-foreground/40'}`}
+                    >
+                      <span>{group.title}</span>
+                      <span className={`w-1.5 h-1.5 rounded-full ${group.set.size > 0 ? 'bg-current' : 'bg-white/20'}`} />
+                    </button>
+                  ))}
+                </div>
+
+                {activePantheons.size > 0 && pantheonOptions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={() => toggleExtendedValue(activePantheons, setActivePantheons, '*', pantheonOptions)}
+                      className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all ${activePantheons.has('*') ? 'bg-rose-500/15 border-rose-500/25 text-rose-300' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'}`}
+                    >
+                      {lang === 'ru' ? 'Все' : 'All'}
+                    </button>
+                    {pantheonOptions.map(p => (
+                      <button
+                        key={p}
+                        onClick={() => toggleExtendedValue(activePantheons, setActivePantheons, p, pantheonOptions)}
+                        className={`px-2 py-0.5 rounded-lg text-[9px] font-bold border transition-all ${activePantheons.has('*') || activePantheons.has(p) ? 'bg-rose-500/10 border-rose-500/20 text-rose-200' : 'bg-white/5 border-white/10 text-muted-foreground/50 hover:bg-white/10 hover:text-muted-foreground'}`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activePlanets.size > 0 && planetOptions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={() => toggleExtendedValue(activePlanets, setActivePlanets, '*', planetOptions)}
+                      className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all ${activePlanets.has('*') ? 'bg-purple-500/15 border-purple-500/25 text-purple-300' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'}`}
+                    >
+                      {lang === 'ru' ? 'Все' : 'All'}
+                    </button>
+                    {planetOptions.map(p => (
+                      <button
+                        key={p}
+                        onClick={() => toggleExtendedValue(activePlanets, setActivePlanets, p, planetOptions)}
+                        className={`px-2 py-0.5 rounded-lg text-[9px] font-bold border transition-all ${activePlanets.has('*') || activePlanets.has(p) ? 'bg-purple-500/10 border-purple-500/20 text-purple-200' : 'bg-white/5 border-white/10 text-muted-foreground/50 hover:bg-white/10 hover:text-muted-foreground'}`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activeElements.size > 0 && elementOptions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={() => toggleExtendedValue(activeElements, setActiveElements, '*', elementOptions)}
+                      className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all ${activeElements.has('*') ? 'bg-orange-500/15 border-orange-500/25 text-orange-300' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'}`}
+                    >
+                      {lang === 'ru' ? 'Все' : 'All'}
+                    </button>
+                    {elementOptions.map(p => (
+                      <button
+                        key={p}
+                        onClick={() => toggleExtendedValue(activeElements, setActiveElements, p, elementOptions)}
+                        className={`px-2 py-0.5 rounded-lg text-[9px] font-bold border transition-all ${activeElements.has('*') || activeElements.has(p) ? 'bg-orange-500/10 border-orange-500/20 text-orange-200' : 'bg-white/5 border-white/10 text-muted-foreground/50 hover:bg-white/10 hover:text-muted-foreground'}`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activeOfferings.size > 0 && offeringOptions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      onClick={() => toggleExtendedValue(activeOfferings, setActiveOfferings, '*', offeringOptions)}
+                      className={`px-2 py-0.5 rounded-lg text-[9px] uppercase tracking-wider font-bold border transition-all ${activeOfferings.has('*') ? 'bg-emerald-500/15 border-emerald-500/25 text-emerald-300' : 'bg-white/5 border-white/10 text-muted-foreground hover:bg-white/10'}`}
+                    >
+                      {lang === 'ru' ? 'Все' : 'All'}
+                    </button>
+                    {offeringOptions.map(p => (
+                      <button
+                        key={p}
+                        onClick={() => toggleExtendedValue(activeOfferings, setActiveOfferings, p, offeringOptions)}
+                        className={`px-2 py-0.5 rounded-lg text-[9px] font-bold border transition-all ${activeOfferings.has('*') || activeOfferings.has(p) ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-200' : 'bg-white/5 border-white/10 text-muted-foreground/50 hover:bg-white/10 hover:text-muted-foreground'}`}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1253,6 +2657,47 @@ export function KnowledgeGraph({ user }: Props) {
                         <button onClick={() => setHideWeakFlows(!hideWeakFlows)} className={`w-9 h-5 rounded-full transition-all relative ${hideWeakFlows ? 'bg-primary' : 'bg-white/10'}`}>
                           <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${hideWeakFlows ? 'left-5' : 'left-1'}`} />
                         </button>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">
+                          {lang === 'ru' ? 'Подсветка фильтров' : 'Filter badges'}
+                        </span>
+                        <button onClick={() => setShowFilterBadges(!showFilterBadges)} className={`w-9 h-5 rounded-full transition-all relative ${showFilterBadges ? 'bg-primary' : 'bg-white/10'}`}>
+                          <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${showFilterBadges ? 'left-5' : 'left-1'}`} />
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">
+                          {lang === 'ru' ? 'Подписи' : 'Labels'}
+                        </span>
+                        <select
+                          value={labelMode}
+                          onChange={(e) => setLabelMode((e.target.value === 'all' ? 'all' : 'important') as any)}
+                          className="bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-[11px] text-foreground"
+                        >
+                          <option value="important">{lang === 'ru' ? 'Важные' : 'Important'}</option>
+                          <option value="all">{lang === 'ru' ? 'Все' : 'All'}</option>
+                        </select>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-[9px] text-muted-foreground uppercase tracking-widest font-bold">
+                          <span>{lang === 'ru' ? 'Лимит узлов' : 'Node limit'}</span>
+                          <span className="text-primary">{maxRenderNodes}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="300"
+                          max="4000"
+                          step="100"
+                          value={maxRenderNodes}
+                          onChange={(e) => setMaxRenderNodes(parseInt(e.target.value, 10))}
+                          className="w-full accent-primary h-1 bg-white/10 rounded-lg appearance-none cursor-pointer"
+                        />
+                        <div className="text-[9px] text-muted-foreground/70">
+                          {lang === 'ru'
+                            ? 'При больших графах отображается подмножество (выделенное + ближайшие + влиятельные).'
+                            : 'Large graphs render a subset (highlighted + neighbors + influential).'}
+                        </div>
                       </div>
                     </>
                   )}
@@ -1353,6 +2798,64 @@ export function KnowledgeGraph({ user }: Props) {
               </button>
             </div>
 
+            <button
+              onClick={() => setPresetModalOpen(true)}
+              className="w-full mt-2 flex items-center justify-center gap-1.5 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/25 text-purple-200 py-2 rounded-xl transition-all text-[10px] uppercase tracking-wider font-bold"
+            >
+              <Tag className="w-3 h-3" />
+              {lang === 'ru' ? 'Пресеты' : 'Presets'}
+            </button>
+
+            <button
+              onClick={runAiHelp}
+              disabled={aiHelpLoading || graphData.nodes.length === 0}
+              className="w-full mt-2 flex items-center justify-center gap-1.5 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/25 text-blue-300 py-2 rounded-xl transition-all text-[10px] uppercase tracking-wider font-bold disabled:opacity-30"
+            >
+              {aiHelpLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+              {lang === 'ru' ? 'Помощь ИИ' : 'AI Help'}
+            </button>
+            {aiHelpError && (
+              <div className="mt-2 text-[11px] text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl p-2">
+                {aiHelpError}
+              </div>
+            )}
+
+            <div className="mt-2 p-3 bg-white/5 border border-white/10 rounded-2xl">
+              <div className="flex items-center justify-between mb-2">
+                <div className="text-[10px] uppercase tracking-widest font-bold text-muted-foreground">
+                  {lang === 'ru' ? 'История паутины' : 'Web history'}
+                </div>
+                <button
+                  onClick={() => {
+                    setWebHistory([])
+                    try {
+                      localStorage.removeItem(HISTORY_KEY)
+                    } catch {}
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-[9px] uppercase tracking-wider font-bold text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+                >
+                  {lang === 'ru' ? 'Очистить' : 'Clear'}
+                </button>
+              </div>
+              <div className="space-y-2 max-h-40 overflow-y-auto pr-1" style={{ scrollbarWidth: 'thin' }}>
+                {webHistory.slice(0, 12).map(ev => (
+                  <div key={ev.id} className="rounded-xl border border-white/10 bg-black/20 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[11px] text-foreground/80 leading-snug">{ev.summary}</div>
+                      <div className="text-[9px] font-mono text-white/30 shrink-0">
+                        {new Date(ev.date).toLocaleDateString()} {new Date(ev.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {webHistory.length === 0 && (
+                  <div className="text-[11px] text-white/30 italic">
+                    {lang === 'ru' ? 'Пока нет событий.' : 'No events yet.'}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* Sync button near Reset */}
             <button
               onClick={async () => {
@@ -1412,12 +2915,17 @@ export function KnowledgeGraph({ user }: Props) {
                     activeElements={activeElements}
                     activeOfferings={activeOfferings}
                     selectedNodeId={selectedNode?.id}
+                    externalHighlightNodeIds={linkScanOpen ? linkScanHighlightNodes : undefined}
+                    externalHighlightLinkIds={linkScanOpen ? linkScanHighlightLinks : undefined}
                     showFlows={showFlows}
                     flowSpeed={flowSpeed}
                     flowIntensity={flowIntensity}
                     flowThickness={flowThickness}
                     hideWeakFlows={hideWeakFlows}
                     isExpanded={isExpanded}
+                    showFilterBadges={showFilterBadges}
+                    maxRenderNodes={maxRenderNodes}
+                    labelMode={labelMode}
                   />
 
                   {/* Analytics panel */}
@@ -1564,21 +3072,42 @@ export function KnowledgeGraph({ user }: Props) {
                                        {lang === 'ru' ? 'AI Сканирование' : 'Find in Myths'}
                                      </button>
                                    </div>
-                                   {mythData && (
-                                  <div className="bg-indigo-500/10 rounded-xl p-3 border border-indigo-500/20 space-y-2 animate-fade-in max-h-48 overflow-y-auto">
+                                   {(mythData || wikiData || wikiLoading || wikiError) && (
+                                 <div className="bg-indigo-500/10 rounded-xl p-3 border border-indigo-500/20 space-y-2 animate-fade-in max-h-56 overflow-y-auto">
                                        <div className="flex justify-between items-start">
                                          <div className="text-[10px] font-bold text-indigo-300 uppercase tracking-wider">
                                            {lang === 'ru' ? 'Найдено в мифах' : 'Mythology Data'}
                                          </div>
-                                         <button onClick={() => setMythData(null)} className="text-muted-foreground hover:text-foreground"><X className="w-3 h-3"/></button>
+                                         <button onClick={() => { setMythData(null); setWikiData(null); setWikiError(null) }} className="text-muted-foreground hover:text-foreground"><X className="w-3 h-3"/></button>
                                        </div>
-                                       <div className="text-xs text-indigo-100 font-medium">{mythData.name}</div>
-                                       {mythData.pantheon && <div className="text-[10px] text-indigo-200">Pantheon: {mythData.pantheon}</div>}
-                                       {mythData.domain && <div className="text-[10px] text-indigo-200">Domain: {mythData.domain}</div>}
-                                       {mythData.description && <div className="text-[10px] text-muted-foreground line-clamp-3">{mythData.description}</div>}
+                                       {mythData?.name && <div className="text-xs text-indigo-100 font-medium">{mythData.name}</div>}
+                                       {mythData?.pantheon && <div className="text-[10px] text-indigo-200">Pantheon: {mythData.pantheon}</div>}
+                                       {mythData?.domain && <div className="text-[10px] text-indigo-200">Domain: {mythData.domain}</div>}
+                                       {mythData?.description && <div className="text-[10px] text-muted-foreground">{mythData.description}</div>}
+                                       <div className="text-[9px] text-indigo-200/80">
+                                         {lang === 'ru'
+                                           ? 'Подсказка: это добавляется в детали сущности (описание), а не напрямую в граф.'
+                                           : 'Note: this fills entity details (description), not the graph directly.'}
+                                       </div>
+                                       {wikiLoading && (
+                                         <div className="text-[10px] text-indigo-200 flex items-center gap-2">
+                                           <Loader2 className="w-3 h-3 animate-spin" />
+                                           {lang === 'ru' ? 'Загружаю полный текст Wikipedia…' : 'Loading full Wikipedia text…'}
+                                         </div>
+                                       )}
+                                       {wikiError && <div className="text-[10px] text-red-300">{wikiError}</div>}
+                                       {wikiData && (
+                                         <button
+                                           onClick={() => setWikiOpen(true)}
+                                           className="w-full py-1 rounded bg-white/10 hover:bg-white/15 text-indigo-100 text-[10px] font-bold uppercase"
+                                         >
+                                           {lang === 'ru' ? 'Открыть Wikipedia (полный текст)' : 'Open Wikipedia (full text)'}
+                                         </button>
+                                       )}
                                        <button 
                                          onClick={mergeMythData}
                                          className="w-full py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[10px] font-bold uppercase"
+                                         disabled={!mythData}
                                        >
                                          {lang === 'ru' ? 'Объединить данные' : 'Merge Data'}
                                        </button>
@@ -1593,6 +3122,14 @@ export function KnowledgeGraph({ user }: Props) {
                                   {isLoading ? <Loader2 className="w-3 h-3 animate-spin"/> : <Sparkles className="w-3 h-3"/>}
                                   {lang === 'ru' ? t.suggestLinks : 'Suggest Links'}
                                 </button>
+                                <button onClick={() => { setManualLinkTargetId(null); setManualLinkTargetQuery(''); setManualLinkRelation('associated_with'); setManualLinkStrength('medium'); setManualLinkOpen(true) }} className="px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-[11px] font-bold tracking-wider flex items-center gap-1">
+                                  <LinkIcon className="w-3 h-3"/>
+                                  {lang === 'ru' ? 'Связать' : 'Link'}
+                                </button>
+                                <button onClick={runLinkScan} className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/25 text-amber-300 text-[11px] font-bold tracking-wider flex items-center gap-1">
+                                  <LinkIcon className="w-3 h-3"/>
+                                  {lang === 'ru' ? 'Скан связи' : 'Scan links'}
+                                </button>
                                 <button onClick={() => setShowSigilGenerator(true)} className="px-3 py-1.5 rounded-lg bg-teal-500/20 border border-teal-500/30 text-teal-400 text-[11px] font-bold tracking-wider flex items-center gap-1">
                                   <ImageIcon className="w-3 h-3"/>
                                   {lang === 'ru' ? t.genSigil : 'Gen Sigil'}
@@ -1601,6 +3138,7 @@ export function KnowledgeGraph({ user }: Props) {
                                   <>
                                     <button onClick={saveNodeEdits} className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold tracking-wider">{lang==='ru'?'Сохранить':'Save'}</button>
                                     <button onClick={() => setEditing(false)} className="px-3 py-1.5 rounded-lg bg-white/10 border border-white/15 text-[11px] font-bold tracking-wider text-muted-foreground">{lang==='ru'?'Отмена':'Cancel'}</button>
+                                    <button onClick={deleteSelectedNode} className="px-3 py-1.5 rounded-lg bg-red-500/15 border border-red-500/30 text-red-400 text-[11px] font-bold tracking-wider">{lang==='ru'?'Удалить':'Delete'}</button>
                                   </>
                                 )}
                               </div>

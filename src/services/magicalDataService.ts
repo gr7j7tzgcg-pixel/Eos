@@ -19,6 +19,8 @@ export interface MythologyEntity {
   domain?: string
   description?: string
   symbol?: string
+  source?: 'local' | 'api' | 'wikipedia' | 'deepseek'
+  sourceUrl?: string
 }
 
 export interface NumerologyProfile {
@@ -148,6 +150,44 @@ const LOCAL_MYTH_DB: Record<string, MythologyEntity> = {
 }
 
 export const MythologyService = {
+  async getWikipediaFullText(name: string): Promise<{ title: string; extract: string; url: string; lang: 'en' | 'ru' } | null> {
+    const isCyrillic = /[а-яА-ЯёЁ]/.test(name)
+    const primaryLang: 'en' | 'ru' = isCyrillic ? 'ru' : 'en'
+
+    const fetchForLang = async (lang: 'en' | 'ru') => {
+      const searchRes = await fetch(`https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(name)}&format=json&origin=*`)
+      const searchData = await searchRes.json().catch(() => ({}))
+      const pageTitle = searchData?.query?.search?.[0]?.title
+      if (!pageTitle) return null
+
+      const contentRes = await fetch(`https://${lang}.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext&titles=${encodeURIComponent(pageTitle)}&format=json&origin=*`)
+      const contentData = await contentRes.json().catch(() => ({}))
+      const pages = contentData?.query?.pages || {}
+      const pageId = Object.keys(pages)[0]
+      if (!pageId || pageId === '-1') return null
+
+      const extract = pages[pageId]?.extract || ''
+      if (!extract) return null
+
+      const url = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(pageTitle.replace(/ /g, '_'))}`
+      return { title: pageTitle, extract, url, lang }
+    }
+
+    try {
+      const primary = await fetchForLang(primaryLang)
+      if (primary) return primary
+    } catch {}
+
+    if (primaryLang === 'ru') {
+      try {
+        const en = await fetchForLang('en')
+        if (en) return en
+      } catch {}
+    }
+
+    return null
+  },
+
   async getEntityInfo(name: string): Promise<MythologyEntity | null> {
     const key = name.toLowerCase()
     // 1. Check Local Cache
@@ -155,7 +195,7 @@ export const MythologyService = {
     if (cached) return JSON.parse(cached)
 
     // 2. Check Local Fallback DB
-    if (LOCAL_MYTH_DB[key]) return LOCAL_MYTH_DB[key]
+    if (LOCAL_MYTH_DB[key]) return { ...LOCAL_MYTH_DB[key], source: 'local' }
 
     // 3. Try Serverless API (skip in local dev to avoid noisy 404/HTML)
     // Actually, in local dev we want to fallback to Wikipedia if serverless is missing
@@ -167,8 +207,9 @@ export const MythologyService = {
         if (serverRes.ok) {
           const entity = await serverRes.json()
           if (entity && entity.name) {
-            localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(entity))
-            return entity
+            const normalized = { ...(entity as any), source: 'api' } as MythologyEntity
+            localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(normalized))
+            return normalized
           }
         }
       } catch {}
@@ -196,7 +237,9 @@ export const MythologyService = {
               name: pageTitle,
               pantheon: 'Unknown', // Hard to extract reliably without AI, but better than nothing
               description: extract.slice(0, 300) + '...',
-              domain: 'Mythology'
+              domain: 'Mythology',
+              source: 'wikipedia',
+              sourceUrl: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(pageTitle.replace(/ /g, '_'))}`
             }
             localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(entity))
             return entity
@@ -227,8 +270,9 @@ Return JSON with keys: name, pantheon, domain, description (max 260 chars), symb
         if (content) {
           const entity = JSON.parse(content)
           if (entity?.name) {
-            localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(entity))
-            return entity
+            const normalized = { ...(entity as any), source: 'deepseek' } as MythologyEntity
+            localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(normalized))
+            return normalized
           }
         }
       }
@@ -253,8 +297,9 @@ Return JSON with keys: name, pantheon, domain, description (max 260 chars), symb
           if (c) {
             const entity = JSON.parse(c)
             if (entity?.name) {
-              localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(entity))
-              return entity
+              const normalized = { ...(entity as any), source: 'deepseek' } as MythologyEntity
+              localStorage.setItem(MYTH_CACHE_KEY + key, JSON.stringify(normalized))
+              return normalized
             }
           }
         }

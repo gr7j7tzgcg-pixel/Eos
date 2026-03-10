@@ -2,8 +2,11 @@ import React, { createContext, useContext, useState, useEffect, useCallback } fr
 import { ChakraState, ChakraName, CHAKRA_INFO, JournalEntry, ChakraData } from './types'
 import { analyzeChakras } from '../../services/openRouterService'
 import { useLang } from '../../contexts/LanguageContext'
+import { translationService } from '../../services/TranslationService'
 
 const STORAGE_KEY = 'esoterica_chakra_v1'
+
+const hasCyrillic = (value: string) => /[а-яА-ЯёЁ]/.test(value)
 
 const DEFAULT_STATE: ChakraState = {
   chakras: (Object.keys(CHAKRA_INFO) as ChakraName[]).reduce((acc, key) => ({
@@ -45,12 +48,32 @@ export function ChakraProvider({ children }: { children: React.ReactNode }) {
           return acc
         }, {} as Record<ChakraName, ChakraData>)
 
+        const mergedJournal = Array.isArray((parsed as any)?.journal)
+          ? ((parsed as any).journal as ChakraState['journal']).map((entry) => {
+              const type = (entry as any)?.entryType
+              const entryType = type === 'chakra_note' || type === 'analysis' ? type : undefined
+              const chakra = (entry as any)?.chakra
+              const chakraOk = chakra && (Object.keys(CHAKRA_INFO) as ChakraName[]).includes(chakra)
+              return {
+                ...entry,
+                entryType: entryType || 'analysis',
+                chakra: chakraOk ? chakra : undefined,
+                emotions: Array.isArray((entry as any)?.emotions) ? (entry as any).emotions : [],
+                chakraImpact: typeof (entry as any)?.chakraImpact === 'object' && (entry as any)?.chakraImpact ? (entry as any).chakraImpact : {},
+                aiAnalysis: typeof (entry as any)?.aiAnalysis === 'string' ? (entry as any).aiAnalysis : '',
+                text: typeof (entry as any)?.text === 'string' ? (entry as any).text : '',
+                date: typeof (entry as any)?.date === 'string' ? (entry as any).date : new Date().toISOString(),
+                id: typeof (entry as any)?.id === 'string' ? (entry as any).id : `chakra_${Date.now()}`,
+              } as JournalEntry
+            })
+          : DEFAULT_STATE.journal
+
         setState({
           ...DEFAULT_STATE,
           ...parsed,
           chakras: mergedChakras,
           history: Array.isArray((parsed as any)?.history) ? ((parsed as any).history as ChakraState['history']) : DEFAULT_STATE.history,
-          journal: Array.isArray((parsed as any)?.journal) ? ((parsed as any).journal as ChakraState['journal']) : DEFAULT_STATE.journal,
+          journal: mergedJournal,
           lastAnalysis: typeof (parsed as any)?.lastAnalysis === 'string' || (parsed as any)?.lastAnalysis === null
             ? ((parsed as any).lastAnalysis as ChakraState['lastAnalysis'])
             : DEFAULT_STATE.lastAnalysis,
@@ -91,15 +114,24 @@ export function ChakraProvider({ children }: { children: React.ReactNode }) {
   const addEntry = useCallback(async (text: string) => {
     setIsAnalyzing(true)
     try {
-      const analysis = await analyzeChakras(text)
+      const analysis = await analyzeChakras(text, lang === 'ru' ? 'ru' : 'en')
+      const shouldTranslate = lang === 'ru' && typeof analysis?.analysis === 'string' && analysis.analysis.trim() && !hasCyrillic(analysis.analysis)
+      const analysisText = shouldTranslate ? await translationService.translate(analysis.analysis, 'ru', 'en') : (analysis.analysis || '')
+      const emotionsTranslated = lang === 'ru'
+        ? await Promise.all((analysis.emotions || []).map(async (e) => {
+            if (!e || hasCyrillic(e)) return e
+            return translationService.translate(e, 'ru', 'en')
+          }))
+        : (analysis.emotions || [])
       
       const newEntry: JournalEntry = {
         id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `chakra_${Date.now()}`,
         date: new Date().toISOString(),
+        entryType: 'analysis',
         text,
-        emotions: analysis.emotions || [],
+        emotions: emotionsTranslated,
         chakraImpact: analysis.chakraImpact || {},
-        aiAnalysis: analysis.analysis || "No analysis provided."
+        aiAnalysis: analysisText || (lang === 'ru' ? 'Анализ энергии недоступен.' : 'Energy analysis unavailable.'),
       }
 
       setState(prev => {
@@ -149,6 +181,22 @@ export function ChakraProvider({ children }: { children: React.ReactNode }) {
       const nextLevel = typeof patch.level === 'number' ? Math.max(0, Math.min(100, patch.level)) : current.level
       const nextBlockedBy = Array.isArray(patch.blockedBy) ? patch.blockedBy : current.blockedBy
       const nextNote = typeof patch.note === 'string' ? patch.note : current.note
+      const noteChanged = typeof patch.note === 'string' && patch.note.trim() !== (current.note || '').trim()
+      const nextJournal = noteChanged && nextNote && nextNote.trim()
+        ? [
+            {
+              id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `chakra_note_${Date.now()}`,
+              date: new Date().toISOString(),
+              entryType: 'chakra_note',
+              chakra,
+              text: nextNote.trim(),
+              emotions: [],
+              chakraImpact: {},
+              aiAnalysis: '',
+            } as JournalEntry,
+            ...prev.journal,
+          ]
+        : prev.journal
       return {
         ...prev,
         chakras: {
@@ -159,7 +207,8 @@ export function ChakraProvider({ children }: { children: React.ReactNode }) {
             blockedBy: nextBlockedBy,
             note: nextNote,
           }
-        }
+        },
+        journal: nextJournal,
       }
     })
   }, [])
